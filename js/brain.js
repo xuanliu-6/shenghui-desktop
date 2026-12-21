@@ -1,0 +1,300 @@
+// 盛惠的"大脑"：本地意图直连 + 可选流式大模型
+// 没有 API Key 也能完整对话：天气、检索、家居、记忆、时间、闲聊全部本地兜底。
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+const pick = (list) => list[Math.floor(Math.random() * list.length)];
+
+const CITY_STOP = /^(今天|明天|后天|现在|外面|这里|那里|本地|当前|一下|这个|那个|天气|气温)$/;
+
+const SYSTEM_PROMPT = `你是「盛惠」，住在用户电脑里的全息粒子 AI 伴侣。说话温柔、简短、带一点俏皮，像熟悉的朋友。
+要求：中文口语，60 字以内，不要列表、不要 Markdown、不要解释自己是什么模型。`;
+
+function adviceFor(code, temp) {
+  if (code >= 95) return '外面在打雷，别往窗边站，我帮你把窗帘拉上了。';
+  if (code >= 61 && code <= 82) return '记得带伞，别淋成落汤鸡。';
+  if (code >= 71 && code <= 86) return '下雪了，出门把围巾带上。';
+  if (temp >= 30) return '有点热，空调我已经帮你调到 24 度。';
+  if (temp <= 5) return '冷得厉害，多穿一件。';
+  return '体感还不错，适合出去走走。';
+}
+
+export class Brain {
+  constructor({ memory, hud }) {
+    this.memory = memory;
+    this.hud = hud;
+  }
+
+  llmConfig() {
+    try {
+      const cfg = JSON.parse(localStorage.getItem('axuan.llm') || 'null');
+      if (cfg && cfg.key && cfg.base && cfg.model) return cfg;
+    } catch (err) { /* 配置损坏则忽略 */ }
+    return null;
+  }
+
+  extractCity(text) {
+    const patterns = [
+      /([\u4e00-\u9fa5]{2,8})(?:今天|明天)?(?:的)?(?:天气|气温|温度)/,
+      /(?:天气|气温|温度)[，,\s]*(?:在|是)?\s*([\u4e00-\u9fa5]{2,8})/,
+    ];
+    for (const rule of patterns) {
+      const m = text.match(rule);
+      if (m) {
+        const value = m[1].replace(/[的了呢啊吧呀]$/, '');
+        if (value && !CITY_STOP.test(value)) return value;
+      }
+    }
+    return this.memory.profile.city || '上海';
+  }
+
+  extractQuery(text) {
+    return text
+      .replace(/^(盛惠[，,]?\s*)?(帮我|请|麻烦)?(搜索|搜一下|搜搜|查一下|查查|查|百科一下|百科|了解一下)\s*/, '')
+      .replace(/(是什么|是谁|怎么样|什么意思|吗|呢|啊)$/g, '')
+      .trim();
+  }
+
+  parseIntent(text) {
+    const t = text.trim();
+    if (/天气|气温|温度|下雨|下雪|带伞/.test(t)) return 'weather';
+    if (/你是谁|你叫什么|介绍.*自己|你是做什么的/.test(t) && t.length < 26) return 'intro';
+    if (/搜索|搜一下|搜搜|查一下|查查|百科|是什么|是谁/.test(t)) return 'search';
+    if (/(开|关|打开|关闭|启动|停止|拉|合|放|播)(灯|空调|窗帘|音响|音乐|歌)/.test(t) || /全开|全关/.test(t)) return 'home';
+    if (/我叫什么|我的名字|我叫啥|我是谁|你叫我什么/.test(t)) return 'memory-name';
+    if (/我在哪|我住哪|我的城市|我在哪个城市/.test(t)) return 'memory-city';
+    if (/清空记忆|忘掉|删除记忆|忘记我/.test(t)) return 'memory-clear';
+    if (/你记得|记忆|了解我|关于我|记住/.test(t)) return 'memory';
+    if (/星轨|黑胶|莫比乌斯|家居模式|检索模式/.test(t) && /打开|看看|切|换/.test(t)) return 'scene';
+    if (/几点|现在时间|日期|几号|星期几/.test(t)) return 'time';
+    if (/你好|嗨|在吗|早上好|晚上好|早安|晚安|谢谢|辛苦了/.test(t)) return 'greet';
+    if (/笑话|逗我|无聊/.test(t)) return 'joke';
+    if (/夸夸我|表扬|我厉害/.test(t)) return 'praise';
+    return 'chat';
+  }
+
+  async *respond(text, signal) {
+    const intent = this.parseIntent(text);
+    const name = this.memory.profile.name;
+
+    if (intent === 'weather') {
+      const city = this.extractCity(text);
+      const data = await this.hud.weather(city);
+      const lead = name ? `${name}，` : '';
+      const line = `${lead}${data.city}现在${data.text}，${data.temp} 度，体感 ${data.feels} 度。${adviceFor(data.code, data.temp)}`
+        + (data.live ? '' : '（联网没通，先用本地示例给你撑着。）');
+      yield* this.typeOut(line, signal);
+      yield* this.typeOut('天气已经挂到莫比乌斯环上转了一圈，你抬头看看。', signal);
+      return;
+    }
+
+    if (intent === 'search') {
+      const q = this.extractQuery(text) || text;
+      const results = await this.hud.search(q);
+      const first = results[0];
+      yield* this.typeOut(name ? `${name}，我查到了。` : '我查到了。', signal);
+      yield* this.typeOut(`${first.title}：${first.snippet}`, signal);
+      yield* this.typeOut(results.length > 1 ? `一共 ${results.length} 张卡片，左边还能继续问。` : '要更深的内容就告诉我关键词。', signal);
+      return;
+    }
+
+    if (intent === 'home') {
+      const mapping = [
+        { key: /灯/, id: 'lamp', label: '阅读灯' },
+        { key: /空调|冷气|暖气/, id: 'ac', label: '空调' },
+        { key: /窗帘|帘子/, id: 'curtain', label: '窗帘' },
+        { key: /音响|音乐|歌/, id: 'speaker', label: '音响' },
+      ];
+      const all = /全开/.test(text) ? true : /全关/.test(text) ? false : null;
+      const targets = mapping.filter((m) => m.key.test(text));
+      if (all !== null) {
+        mapping.forEach((m) => this.hud.setHome(m.id, all));
+        yield* this.typeOut(`${name ? name + '，' : ''}${all ? '全部打开' : '全部关闭'}了，粒子形态已经跟着切换。`, signal);
+        return;
+      }
+      if (!targets.length) {
+        yield* this.typeOut('你想开哪一个？灯、空调、窗帘还是音响？', signal);
+        return;
+      }
+      const target = targets[0];
+      const on = !/关|停|合|暂停/.test(text);
+      this.hud.setHome(target.id, on);
+      const flavor = {
+        lamp: on ? '灯亮了，暖光粒子顺着灯罩流下来。' : '灯灭了，房间安静下来。',
+        ac: on ? '空调切到制冷 24 度，冷气波纹已经出来了。' : '空调关掉了，省点电。',
+        curtain: on ? '窗帘拉开，光进来了。' : '窗帘合上，外面看不见你了。',
+        speaker: on ? '音响开始播放，黑胶那 64 段音波也跳起来了。' : '音乐停了。',
+      }[target.id];
+      yield* this.typeOut(`${target.label}${on ? '已打开' : '已关闭'}。${flavor}`, signal);
+      return;
+    }
+
+    if (intent === 'memory-name') {
+      const n = this.memory.profile.name;
+      yield* this.typeOut(n ? `你让我称呼你「${n}」，这个写在永驻画像里，重启也不会丢。` : '你还没告诉我怎么称呼你。说一句「叫我某某」就行。', signal);
+      return;
+    }
+
+    if (intent === 'memory-city') {
+      const c = this.memory.profile.city;
+      yield* this.typeOut(c ? `你常驻在「${c}」，天气预报我也按这个城市取。` : '我还不知道你在哪座城市。告诉我「我在杭州」就好。', signal);
+      return;
+    }
+
+    if (intent === 'memory-clear') {
+      this.memory.clear();
+      this.hud.setProfile(this.memory.profile, 0);
+      yield* this.typeOut('记忆清空了，称呼、城市和习惯都不留。我们重新认识一次。', signal);
+      return;
+    }
+
+    if (intent === 'memory') {
+      const hits = this.memory.search(text, 3);
+      yield* this.typeOut(`本地记忆 ${this.memory.items.length} 条，核心画像：${this.memory.summary()}。`, signal);
+      if (hits.length) {
+        yield* this.typeOut(`最近的关联是「${hits[0].item.text.slice(0, 42)}」。`, signal);
+      } else {
+        yield* this.typeOut('暂时没翻到更贴近的旧对话，你再多说点。', signal);
+      }
+      return;
+    }
+
+    if (intent === 'scene') {
+      const scene = /黑胶/.test(text) ? 'vinyl' : /莫比乌斯/.test(text) ? 'mobius' : /家居/.test(text) ? 'home' : /检索/.test(text) ? 'search' : 'orbit';
+      this.hud.openScene(scene);
+      const label = { vinyl: '星尘黑胶', mobius: '莫比乌斯环', home: '智能家居', search: '检索卡片', orbit: '三层星轨' }[scene];
+      yield* this.typeOut(`切到${label}了。三万颗粒子在重新排队。`, signal);
+      return;
+    }
+
+    if (intent === 'time') {
+      const now = new Date();
+      const week = ['日', '一', '二', '三', '四', '五', '六'][now.getDay()];
+      const hh = String(now.getHours()).padStart(2, '0');
+      const mm = String(now.getMinutes()).padStart(2, '0');
+      yield* this.typeOut(`现在是 ${hh}:${mm}，${now.getFullYear()} 年 ${now.getMonth() + 1} 月 ${now.getDate()} 日，星期${week}。`, signal);
+      return;
+    }
+
+    if (intent === 'intro') {
+      yield* this.typeOut('我是盛惠，住在你电脑里的全息粒子生命体。', signal);
+      yield* this.typeOut('身体是三万颗实体粒子，分三层星轨绕着你转；你说话我能听见，开口就能打断我。', signal);
+      yield* this.typeOut('我的记忆只留在你本机，越聊越像认识很久的人。', signal);
+      return;
+    }
+
+    if (intent === 'greet') {
+      const h = new Date().getHours();
+      const when = h < 6 ? '这么晚还没睡' : h < 11 ? '早上好' : h < 18 ? '下午好' : '晚上好';
+      yield* this.typeOut(`${name ? name + '，' : ''}${when}。我在。`, signal);
+      return;
+    }
+
+    if (intent === 'joke') {
+      yield* this.typeOut(pick([
+        '我试着讲个冷笑话：三万颗粒子集体请假，结果星轨变成了省略号……它们说，这叫躺平。',
+        '有人问我为什么一直绕圈，我说这不是绕圈，这是保持热爱。',
+        '我的内存里存了很多事，但最占地方的是你上次说想吃火锅。',
+      ]), signal);
+      return;
+    }
+
+    if (intent === 'praise') {
+      yield* this.typeOut(pick([
+        '你今天能把这些事扛下来，已经很强了。粒子都替你亮了一下。',
+        '我见过很多指令，你的表达是最清楚的那一类。',
+        '别怀疑，你今天做得比昨天好。我记着呢。',
+      ]), signal);
+      return;
+    }
+
+    if (this.llmConfig()) {
+      const context = this.memory.contextFor(text, 4);
+      const memoryLines = context.hits.map((hit) => `- ${hit.item.text.slice(0, 80)}`).join('\n');
+      const messages = [
+        { role: 'system', content: `${SYSTEM_PROMPT}\n用户画像：${this.memory.summary()}\n相关记忆：\n${memoryLines || '（暂无）'}` },
+        { role: 'user', content: text },
+      ];
+      try {
+        let got = false;
+        for await (const chunk of this.llmStream(messages, signal)) {
+          got = true;
+          yield chunk;
+        }
+        if (got) return;
+      } catch (err) {
+        yield* this.typeOut('大模型接口没连上，我先用本地大脑回答。', signal);
+      }
+    }
+
+    // 本地兜底：带着记忆回应
+    const hits = this.memory.search(text, 2);
+    if (hits.length && hits[0].score > 0.25) {
+      yield* this.typeOut(`${name ? name + '，' : ''}我记得你提过「${hits[0].item.text.slice(0, 30)}」。`, signal);
+      yield* this.typeOut(pick([
+        '这件事我放在本地记忆里了，你想从哪一段接着说？',
+        '要不要顺着这个再往下聊一点？我不会告诉别人。',
+      ]), signal);
+      return;
+    }
+    yield* this.typeOut(pick([
+      `我在听。${name ? name + '，' : ''}这句话我记进本地记忆了，下次会更懂你。`,
+      '收到。我的三万颗粒子刚刚为你重排了一次轨道。',
+      '嗯，我记下了。记忆只留在你电脑里，不会出门。',
+    ]), signal);
+    yield* this.typeOut(pick(['想聊点什么，工作、天气，还是让我打开黑胶？', '要不要我顺手看看你那边的天气？']), signal);
+  }
+
+  async *typeOut(text, signal, speed = 26) {
+    if (!text) return;
+    let buf = '';
+    for (const ch of Array.from(text)) {
+      if (signal && signal.aborted) return;
+      buf += ch;
+      if (buf.length >= 3 || /[，。！？；、,.!?]/.test(ch)) {
+        yield buf;
+        buf = '';
+        await sleep(speed);
+      }
+    }
+    if (buf) yield buf;
+  }
+
+  async *llmStream(messages, signal) {
+    const cfg = this.llmConfig();
+    const base = cfg.base.replace(/\/+$/, '');
+    const url = `${base}${/deepseek\.com$/.test(base) ? '/chat/completions' : '/v1/chat/completions'}`;
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${cfg.key}`,
+      },
+      body: JSON.stringify({ model: cfg.model, messages, stream: true, temperature: 0.8 }),
+      signal,
+    });
+    if (!res.ok) throw new Error(`LLM ${res.status}`);
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split('\n');
+      buffer = lines.pop() || '';
+      for (const line of lines) {
+        const trimmed = line.trim();
+        if (!trimmed.startsWith('data:')) continue;
+        const data = trimmed.slice(5).trim();
+        if (data === '[DONE]') return;
+        try {
+          const json = JSON.parse(data);
+          const delta = json.choices && json.choices[0] && json.choices[0].delta
+            && json.choices[0].delta.content;
+          if (delta) yield delta;
+        } catch (err) { /* 半包数据等下一轮 */ }
+      }
+    }
+  }
+}

@@ -1,0 +1,9 @@
+{
+  "name": "shenghui-desktop",
+  "productName": "盛惠",
+  "version": "1.0.0",
+  "description": "盛惠 SHENGHUI · 全息粒子 AI 伴侣（独立桌面版）",
+  "main": "src/main.js",
+  "private": true,
+  "author": "盛惠"
+}

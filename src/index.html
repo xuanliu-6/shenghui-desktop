@@ -1,0 +1,182 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>盛惠 · 全息粒子 AI 伴侣</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Ccircle cx='32' cy='32' r='26' fill='none' stroke='%2366e0ff' stroke-width='2'/%3E%3Ccircle cx='32' cy='32' r='8' fill='%23ffd68a'/%3E%3C/svg%3E" />
+<link rel="stylesheet" href="./css/app.css" />
+</head>
+<body>
+
+<div id="stage">
+  <canvas id="gl"></canvas>
+  <div class="aurora"></div>
+  <div class="grain"></div>
+  <div class="vignette"></div>
+</div>
+
+<header class="topbar">
+  <div class="brand">
+    <div class="logo">盛</div>
+    <div class="brand-text">
+      <h1>盛惠 <span>SHENGHUI</span></h1>
+      <p>全息粒子 AI 伴侣 · 3 万颗 WebGL2 实体粒子</p>
+    </div>
+  </div>
+  <div class="stats">
+    <div class="stat"><b id="fps">--</b><span>FPS</span></div>
+    <div class="stat"><b id="particleCount">30,000</b><span>粒子</span></div>
+    <div class="stat"><b id="latency">--</b><span>打断延迟 ms</span></div>
+    <div class="stat"><b id="sceneName">星轨</b><span>当前形态</span></div>
+  </div>
+</header>
+
+<aside class="panel panel-left">
+  <section class="block">
+    <div class="block-title"><span>状态内核</span><i id="stateDot" class="dot"></i></div>
+    <div class="state-name" id="stateName">待机</div>
+    <div class="meter"><i id="levelBar"></i></div>
+    <p class="hint" id="vadHint">声压实时监测 · 等待你开口</p>
+  </section>
+
+  <section class="block">
+    <div class="block-title"><span>全双工语音</span><em id="micState">未开启</em></div>
+    <button id="micBtn" class="wide-btn">开启麦克风 · 随时插话</button>
+    <button id="gestureBtn" class="wide-btn gesture-btn">开启手势 · 本地识别</button>
+    <div class="kv"><span>声学检测窗口</span><b>10.7 ms</b></div>
+    <div class="kv"><span>最近一次打断</span><b id="latencyMini">-- ms</b></div>
+    <div class="kv"><span>手势状态</span><b id="gestureState">未开启</b></div>
+    <p class="hint">回答到一半直接开口，VAD 命中后立刻停声、切换新话题。</p>
+    <p class="hint">手势识别在本地运行，摄像头画面不上传、不录制；没有摄像头时按钮和键盘照常可用。</p>
+  </section>
+
+  <section class="block">
+    <div class="block-title"><span>克隆声线</span><em id="voiceMode">系统声线</em></div>
+    <div class="voice-list" id="voiceList">
+      <button class="voice-btn active" data-voice="elite">
+        <b>精英男声</b><span>沉稳 · 低音 · 语速快</span>
+      </button>
+      <button class="voice-btn" data-voice="cinema">
+        <b>英式电影原声</b><span>深腔 · 慢速 · 叙事感</span>
+      </button>
+      <button class="voice-btn" data-voice="friday">
+        <b>星期五女声</b><span>清亮 · 利落 · 助手腔</span>
+      </button>
+      <button class="voice-btn" data-voice="sweet">
+        <b>温柔女声</b><span>柔和 · 偏慢 · 安抚感</span>
+      </button>
+      <button class="voice-btn" data-voice="youth">
+        <b>少年感男声</b><span>清亮 · 年轻 · 有活力</span>
+      </button>
+    </div>
+    <button id="voiceTest" class="ghost-btn">试听当前声线</button>
+    <p class="hint" id="voiceHint">浏览器内用系统合成声线做实时兜底；接入本地神经克隆后自动切换。</p>
+  </section>
+</aside>
+
+<aside class="panel panel-right">
+  <section class="block">
+    <div class="block-title"><span>永驻核心画像</span><em id="memCount">0 条记忆</em></div>
+    <div class="profile-grid">
+      <div><span>称呼</span><b id="profileName">未填写</b></div>
+      <div><span>城市</span><b id="profileCity">未填写</b></div>
+    </div>
+    <div class="habits" id="profileHabits"><span class="empty">还没有习惯记录，聊聊看</span></div>
+    <p class="hint">画像与向量记忆只写入本机 localStorage，不上传任何服务器。</p>
+    <div class="row-btns">
+      <button id="memExport" class="ghost-btn small">导出记忆</button>
+      <button id="memClear" class="ghost-btn small danger">清空记忆</button>
+    </div>
+  </section>
+
+  <section class="block">
+    <div class="block-title"><span>全息形态</span><em id="morphState">融合中</em></div>
+    <div class="scene-grid" id="sceneGrid">
+      <button class="scene-btn active" data-scene="orbit">星轨</button>
+      <button class="scene-btn" data-scene="weather">天气</button>
+      <button class="scene-btn" data-scene="search">检索</button>
+      <button class="scene-btn" data-scene="home">家居</button>
+      <button class="scene-btn" data-scene="vinyl">黑胶</button>
+      <button class="scene-btn" data-scene="mobius">莫比乌斯</button>
+    </div>
+    <div class="home-mini" id="homeMini">
+      <button data-device="lamp" data-on="0">灯</button>
+      <button data-device="ac" data-on="0">空调</button>
+      <button data-device="curtain" data-on="0">窗帘</button>
+      <button data-device="speaker" data-on="0">音响</button>
+    </div>
+    <div class="row-btns">
+      <button id="qualityBtn" class="ghost-btn small">画质：高画质</button>
+    </div>
+  </section>
+
+  <details class="block settings">
+    <summary>语言模型接入（可选）</summary>
+    <p class="hint">不填也能完整运行：默认走本地意图大脑。填 DeepSeek / OpenAI 兼容接口后走流式大模型。</p>
+    <input id="settingsBase" placeholder="Base URL，如 https://api.deepseek.com" />
+    <input id="settingsModel" placeholder="模型名，如 deepseek-chat" />
+    <input id="settingsKey" type="password" placeholder="API Key（只存本机）" />
+    <input id="settingsTts" placeholder="本地克隆 TTS 地址（可选，如 http://127.0.0.1:9880/tts）" />
+    <button id="settingsSave" class="ghost-btn">保存</button>
+  </details>
+</aside>
+
+<section class="hud-card weather-card" id="weatherCard" hidden>
+  <div class="hud-head"><span id="weatherCity">上海</span><em id="weatherTag">实时</em></div>
+  <div class="weather-main">
+    <div class="temp"><b id="weatherTemp">--</b><i>°C</i></div>
+    <div class="weather-desc">
+      <strong id="weatherText">正在取回天空</strong>
+      <span id="weatherSub">体感 -- · 湿度 -- · 风 --</span>
+    </div>
+  </div>
+  <div class="forecast" id="weatherForecast"></div>
+</section>
+
+<section class="search-cards" id="searchCards" hidden></section>
+
+<section class="hud-card home-panel" id="homePanel" hidden>
+  <div class="hud-head"><span>智能家居 · 粒子联动</span><em id="homeHint">全部离线模拟</em></div>
+  <div class="device-grid" id="deviceGrid">
+    <button class="device" data-device="lamp" data-on="0"><i>灯</i><b>阅读灯</b><span>关</span></button>
+    <button class="device" data-device="ac" data-on="0"><i>风</i><b>空调</b><span>关</span></button>
+    <button class="device" data-device="curtain" data-on="0"><i>帘</i><b>窗帘</b><span>合</span></button>
+    <button class="device" data-device="speaker" data-on="0"><i>音</i><b>音响</b><span>停</span></button>
+  </div>
+</section>
+
+<section class="hud-card vinyl-panel" id="vinylPanel" hidden>
+  <div class="hud-head"><span>星尘黑胶</span><em>64 段音波</em></div>
+  <div class="vinyl-track"><b id="vinylTitle">Stardust · 盛惠</b><span id="vinylSub">音源：麦克风</span></div>
+  <div class="band-strip" id="bandStrip"></div>
+  <div class="row-btns">
+    <button class="ghost-btn small" id="vinylMic">用麦克风驱动</button>
+    <button class="ghost-btn small" id="vinylDemo">演示节拍</button>
+  </div>
+</section>
+
+<section class="chat-log" id="chatLog" aria-live="polite"></section>
+
+<footer class="dock">
+  <div class="state-chips" id="stateChips">
+    <button data-state="idle" class="active">待机</button>
+    <button data-state="listening">倾听</button>
+    <button data-state="thinking">思考</button>
+    <button data-state="speaking">说话</button>
+  </div>
+  <div class="input-wrap">
+    <span class="input-icon">⌁</span>
+    <input id="chatInput" placeholder="说点什么，或按 V 开麦直接说话…" autocomplete="off" />
+    <button id="sendBtn">发送</button>
+    <button id="ttsStop" class="stop-btn" title="停止发声">■</button>
+  </div>
+  <div class="dock-note" id="dockNote">回车发送 · V 开关麦克风 · 1-4 切状态 · Q/W/E 切形态</div>
+</footer>
+
+<div class="interrupt-flash" id="interruptFlash"><b>已打断</b><span id="interruptMs">-- ms</span></div>
+<div class="toast" id="toast"></div>
+
+<script type="module" src="./js/app.js"></script>
+</body>
+</html>

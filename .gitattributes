@@ -1,0 +1,12 @@
+* text=auto eol=lf
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.ico binary
+*.png binary
+*.wasm binary
+*.tflite binary
+*.data binary
+*.pak binary
+*.dll binary
+*.exe binary
+*.asar binary

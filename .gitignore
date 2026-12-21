@@ -1,0 +1,41 @@
+# === Electron 运行时（方案 A：不进仓库，完整桌面包走 GitHub Releases）===
+shenghui.exe
+*.dll
+*.pak
+*.bin
+*.dat
+*.asar
+vk_swiftshader_icd.json
+vulkan-1.dll
+version
+resources/
+locales/
+
+# 依赖与安装产物
+node_modules/
+dist/
+out/
+*.vsix
+
+# 运行与调试产物
+*.log
+out.txt
+err.txt
+desktop.log
+.tmp/
+*.tmp
+*.bak
+*.swp
+*.orig
+*.rej
+
+# 系统与编辑器
+Thumbs.db
+Desktop.ini
+.DS_Store
+.idea/
+.vscode/
+
+# 个人数据（运行时缓存 / 测试用 user-data-dir）
+userdata/
+ud/
