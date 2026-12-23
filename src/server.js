@@ -7,6 +7,70 @@ const http = require('node:http');
 const fs = require('node:fs');
 const path = require('node:path');
 
+/* ---------------- 检索代理（与网页版 serve.py 同一套抓取逻辑） ---------------- */
+const SEARCH_TTL = 5 * 60 * 1000;
+const SEARCH_TIMEOUT = 9000;
+const SEARCH_CACHE = new Map();
+const SEARCH_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0 Safari/537.36';
+
+const ENTITY_MAP = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ' };
+
+function decodeEntities(text) {
+  return String(text || '').replace(/&(#\d+|#x[0-9a-f]+|[a-z]+);/gi, (whole, code) => {
+    const key = String(code).toLowerCase();
+    if (key.startsWith('#')) {
+      const num = key.startsWith('#x') ? parseInt(key.slice(2), 16) : parseInt(key.slice(1), 10);
+      return Number.isFinite(num) && num > 0 && num < 0x110000 ? String.fromCodePoint(num) : whole;
+    }
+    return Object.prototype.hasOwnProperty.call(ENTITY_MAP, key) ? ENTITY_MAP[key] : whole;
+  });
+}
+
+const stripTags = (raw) => decodeEntities(String(raw || '').replace(/<[^>]+>/g, '')).replace(/\s+/g, ' ').trim();
+
+/**
+ * 服务端代理必应搜索，绕开浏览器跨域；结果在内存里缓存 5 分钟。
+ * 失败时抛错，由调用方转成空结果，让前端落到维基 / 本地兜底。
+ */
+async function searchWeb(query, timeout = SEARCH_TIMEOUT) {
+  const q = String(query || '').trim().slice(0, 80);
+  if (!q) return { items: [], source: 'empty' };
+
+  const cached = SEARCH_CACHE.get(q);
+  if (cached && Date.now() - cached.at < SEARCH_TTL) return cached.payload;
+
+  const url = `https://cn.bing.com/search?q=${encodeURIComponent(q)}&setlang=zh-CN&cc=CN`;
+  const res = await fetch(url, {
+    headers: {
+      'User-Agent': SEARCH_UA,
+      'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.6',
+    },
+    signal: AbortSignal.timeout(timeout),
+  });
+  if (!res.ok) throw new Error(`bing ${res.status}`);
+  const page = await res.text();
+
+  const items = [];
+  const blocks = page.match(/<li class="b_algo"[\s\S]*?<\/li>/g) || [];
+  for (const block of blocks.slice(0, 3)) {
+    const titleMatch = block.match(/<h2[^>]*>([\s\S]*?)<\/h2>/);
+    const title = titleMatch ? stripTags(titleMatch[1]) : '';
+    if (!title) continue;
+    const snippetMatch = block.match(/<p[^>]*>([\s\S]*?)<\/p>/);
+    const snippet = snippetMatch ? stripTags(snippetMatch[1]) : '';
+    const linkMatch = block.match(/<h2[^>]*>\s*<a[^>]+href="([^"]+)"/);
+    items.push({
+      title,
+      snippet: snippet.slice(0, 180) || '必应没有返回摘要。',
+      url: linkMatch ? linkMatch[1] : '',
+    });
+  }
+
+  const payload = { items, source: 'cn.bing.com', query: q };
+  SEARCH_CACHE.set(q, { at: Date.now(), payload });
+  return payload;
+}
+
 const MIME = {
   '.html': 'text/html; charset=utf-8',
   '.htm': 'text/html; charset=utf-8',
@@ -95,6 +159,31 @@ function startStaticServer(opts) {
       res.end('Method Not Allowed');
       return;
     }
+
+    // 检索代理：结构与网页版 serve.py 一致，前端 hud.js 不用区分环境
+    let searchUrl = null;
+    try {
+      searchUrl = new URL(String(req.url || '/'), 'http://127.0.0.1');
+    } catch {
+      searchUrl = null;
+    }
+    if (searchUrl && searchUrl.pathname === '/api/search') {
+      const keyword = searchUrl.searchParams.get('q') || '';
+      searchWeb(keyword)
+        .catch((err) => ({ items: [], error: String(err && err.message ? err.message : err), source: 'offline' }))
+        .then((payload) => {
+          const body = Buffer.from(JSON.stringify(payload), 'utf8');
+          res.writeHead(200, {
+            'Content-Type': 'application/json; charset=utf-8',
+            'Cache-Control': 'no-store',
+            'Access-Control-Allow-Origin': '*',
+            'Content-Length': body.length,
+          });
+          res.end(method === 'HEAD' ? undefined : body);
+        });
+      return;
+    }
+
     let rel;
     try {
       rel = decodeURIComponent(String(req.url || '/').split('?')[0].split('#')[0]);
@@ -231,4 +320,4 @@ function startStaticServer(opts) {
   });
 }
 
-module.exports = { startStaticServer, MIME };
+module.exports = { startStaticServer, MIME, searchWeb };

@@ -12,11 +12,23 @@ const HANDS_ASSET_BASE = './vendor/mediapipe/hands/';
 export const GESTURE_INFO = {
   openPalm: { emoji: '✋', label: '张开手掌', action: '唤醒' },
   fist: { emoji: '✊', label: '握拳', action: '静音 / 回待机' },
-  victory: { emoji: '✌️', label: '剪刀手', action: '切换形态' },
+  victory: { emoji: '✌️', label: '剪刀手 · 数字 2', action: '切换形态' },
   ok: { emoji: '👌', label: 'OK 手势', action: '确认发送' },
   thumbsUp: { emoji: '👍', label: '竖大拇指', action: '彩蛋' },
+  digit1: { emoji: '☝️', label: '数字 1 · 搜索', action: '搜索' },
+  digit3: { emoji: '3️⃣', label: '数字 3 · 天气', action: '查天气' },
+  digit4: { emoji: '4️⃣', label: '数字 4 · 电脑状态', action: '查看电脑状态' },
   clap: { emoji: '👏', label: '鼓掌', action: '唤醒彩蛋' },
 };
+
+// 小窗预览的隐私模式：原始画面 / 模糊 / 仅骨架
+export const PREVIEW_MODES = [
+  { id: 'raw', label: '原始画面', short: '原始' },
+  { id: 'blur', label: '模糊画面（只露手不露脸）', short: '模糊' },
+  { id: 'skeleton', label: '仅骨架（不显示画面）', short: '骨架' },
+];
+
+const PREVIEW_KEY = 'axuan.gesture.preview';
 
 const PALM_POINTS = [0, 5, 9, 13, 17];
 
@@ -26,6 +38,16 @@ const FINGERS = {
   ring: { pip: 14, tip: 16 },
   pinky: { pip: 18, tip: 20 },
 };
+
+// 手指「伸开 / 收起」的判定门槛。距离是相对掌心质心量的，小指本身短，
+// 用 1.15 这种高门槛会把明显张开的手判成没伸开；这里按手指长短取更贴合的阈值。
+const EXTEND_REACH = 0.82;
+const EXTEND_UNFOLD = 1.08;
+const FOLD_REACH = 0.72;
+const FOLD_UNFOLD = 0.95;
+const THUMB_EXTEND_REACH = 0.86;
+const THUMB_EXTEND_UNFOLD = 0.98;
+const THUMB_FOLD_REACH = 0.76;
 
 // 21 个关键点的骨架连线，用来在小窗预览上画关键点
 const CONNECTIONS = [
@@ -78,9 +100,10 @@ export class Gesture {
     this.emitted = null;
     this.lastEmitAt = {};
 
-    // 单手鼓掌检测：快速连续两次「张开→握拳」（捏合）→ 触发
-    this.clap = { openAt: 0, hits: [], firedAt: 0 };
+    // 鼓掌检测：双手腕距在短时间内骤减又分开，1 秒内两次算一次鼓掌
+    this.clap = { far: false, farAt: 0, hits: [], firedAt: 0 };
     this.frameErrorShown = false;
+    this.previewMode = this._savedPreviewMode();
   }
 
   on(name, fn) {
@@ -140,9 +163,9 @@ export class Gesture {
 
     const hands = new window.Hands({ locateFile: (file) => HANDS_ASSET_BASE + file });
     hands.setOptions({
-      maxNumHands: 1,
+      maxNumHands: 2,
       modelComplexity: 0,
-      minDetectionConfidence: 0.6,
+      minDetectionConfidence: 0.55,
       minTrackingConfidence: 0.5,
       selfieMode: false,
     });
@@ -199,7 +222,7 @@ export class Gesture {
     this.active = false;
     this.candidate = null;
     this.emitted = null;
-    this.clap = { openAt: 0, hits: [], firedAt: 0 };
+    this.clap = { far: false, farAt: 0, hits: [], firedAt: 0 };
     if (this.dom) {
       this.dom.root.hidden = true;
       this._clearCanvas();
@@ -215,6 +238,7 @@ export class Gesture {
     root.hidden = true;
     root.innerHTML = '<div class="gesture-cam-head">'
       + '<span>本地手势识别</span>'
+      + '<button type="button" class="gesture-privacy" title="切换预览隐私模式">原始</button>'
       + '<button type="button" class="gesture-toggle">隐藏</button>'
       + '</div>'
       + '<div class="gesture-cam-body">'
@@ -240,7 +264,35 @@ export class Gesture {
       canvas: root.querySelector('canvas'),
       badge: root.querySelector('.gesture-badge b'),
       badgeBox: root.querySelector('.gesture-badge'),
+      privacy: root.querySelector('.gesture-privacy'),
     };
+    this.dom.privacy.addEventListener('click', () => this._cyclePreview());
+    this._applyPreviewMode(false);
+  }
+
+  _savedPreviewMode() {
+    try {
+      const saved = localStorage.getItem(PREVIEW_KEY);
+      if (PREVIEW_MODES.some((mode) => mode.id === saved)) return saved;
+    } catch (err) { /* localStorage 不可用时保持默认 */ }
+    return 'raw';
+  }
+
+  _applyPreviewMode(notify) {
+    if (!this.dom) return;
+    const mode = PREVIEW_MODES.find((item) => item.id === this.previewMode) || PREVIEW_MODES[0];
+    this.dom.root.dataset.preview = mode.id;
+    this.dom.privacy.textContent = mode.short;
+    this.dom.privacy.title = `预览模式：${mode.label}（点击切换）`;
+    if (notify) this.emit('preview', { mode: mode.id, label: mode.label });
+  }
+
+  _cyclePreview() {
+    const index = PREVIEW_MODES.findIndex((item) => item.id === this.previewMode);
+    const next = PREVIEW_MODES[(index + 1) % PREVIEW_MODES.length];
+    this.previewMode = next.id;
+    try { localStorage.setItem(PREVIEW_KEY, next.id); } catch (err) { /* 忽略写入失败 */ }
+    this._applyPreviewMode(true);
   }
 
   _setBadge(name, pendingText) {
@@ -308,21 +360,32 @@ export class Gesture {
     this._draw(lmList);
 
     let raw = null;
-    for (const lm of lmList) {
-      if (this._scanClap(this._measure(lm, aspect), now)) {
-        raw = 'clap';
-        break;
-      }
+    if (lmList.length >= 2 && this._scanClap(lmList, aspect, now)) {
+      raw = 'clap';
     }
-    if (!raw) {
-      for (const lm of lmList) {
-        raw = this._classify(this._measure(lm, aspect));
-        if (raw) break;
-      }
+    if (!raw && lmList.length) {
+      // 双手同帧出现时只取置信度更高的那只做单手判定，避免两只手互相干扰
+      const hand = this._pickHand(lmList, res.multiHandedness || []);
+      raw = this._classify(this._measure(hand, aspect));
     }
 
     this._setBadge(raw);
     this._track(raw, now);
+  }
+
+  _pickHand(lmList, handedness) {
+    if (lmList.length === 1) return lmList[0];
+    let best = 0;
+    let bestScore = -1;
+    handedness.forEach((item, i) => {
+      if (!lmList[i]) return;
+      const score = item && typeof item.score === 'number' ? item.score : 0;
+      if (score > bestScore) {
+        bestScore = score;
+        best = i;
+      }
+    });
+    return lmList[best];
   }
 
   _measure(lm, aspect) {
@@ -344,8 +407,8 @@ export class Gesture {
       const unfold = dist(p(cfg.tip), palm) / Math.max(1e-4, dist(p(cfg.pip), palm));
       fingers[name] = {
         reach,
-        extended: reach > 1.15 && unfold > 1.07,
-        folded: reach < 0.95 || unfold < 0.98,
+        extended: reach > EXTEND_REACH && unfold > EXTEND_UNFOLD,
+        folded: reach < FOLD_REACH || unfold < FOLD_UNFOLD,
       };
     });
 
@@ -362,8 +425,8 @@ export class Gesture {
       thumbTip,
       thumb: {
         reach: thumbReach,
-        extended: thumbReach > 1.0 && thumbUnfold > 1.0,
-        folded: thumbReach < 0.9,
+        extended: thumbReach > THUMB_EXTEND_REACH && thumbUnfold > THUMB_EXTEND_UNFOLD,
+        folded: thumbReach < THUMB_FOLD_REACH,
       },
       pinch: dist(thumbTip, p(8)) / scale,
     };
@@ -377,10 +440,17 @@ export class Gesture {
 
     // OK：拇指与食指成环，其余三指伸出
     if (m.pinch < 0.5 && middle.extended && ring.extended && pinky.extended) return 'ok';
+    // 数字 3：拇指 + 食指 + 中指三指张开，无名指小指收起，且拇指食指不接触（否则算 OK）
+    if (m.thumb.extended && index.extended && middle.extended
+      && ring.folded && pinky.folded && m.pinch >= 0.5) return 'digit3';
     // 张开手掌：四个手指加拇指都远离掌心
     if (fourExtended && m.thumb.extended) return 'openPalm';
-    // 剪刀手：食指、中指伸出，其余收起
+    // 数字 4：四指伸直，拇指收起（和张开手掌靠拇指区分）
+    if (fourExtended && !m.thumb.extended) return 'digit4';
+    // 剪刀手（数字 2）：食指、中指伸出，其余收起
     if (index.extended && middle.extended && ring.folded && pinky.folded) return 'victory';
+    // 数字 1：只伸食指，其余手指和拇指都收起
+    if (index.extended && middle.folded && ring.folded && pinky.folded && !m.thumb.extended) return 'digit1';
     // 竖大拇指：仅拇指伸出，且拇指尖朝上
     if (m.thumb.extended && fourFolded) {
       const up = (m.wrist.y - m.thumbTip.y) / m.scale;
@@ -391,30 +461,26 @@ export class Gesture {
     return null;
   }
 
-  /** 单手鼓掌：快速连续两次「张开→握拳」（捏合动作）。 */
-  _scanClap(m, now) {
-    if (!m) return false;
-    const { index, middle, ring, pinky } = m.fingers;
-    const fourExtended = index.extended && middle.extended && ring.extended && pinky.extended;
-    const fourFolded = index.folded && middle.folded && ring.folded && pinky.folded;
-    const open = fourExtended && m.thumb.extended;
-    const fist = fourFolded && !m.thumb.extended;
+  /** 鼓掌：双手手腕距离在短时间内骤减又分开，1 秒内两次算一次鼓掌。 */
+  _scanClap(lmList, aspect, now) {
+    const a = this._measure(lmList[0], aspect);
+    const b = this._measure(lmList[1], aspect);
+    const scale = Math.max(1e-4, (a.scale + b.scale) / 2);
+    const gap = dist(a.wrist, b.wrist) / scale;
     const c = this.clap;
 
-    // 记录"张开"瞬间
-    if (open) {
-      c.openAt = now;
+    if (gap > 2.0) {
+      c.far = true;
+      c.farAt = now;
       return false;
     }
-    // 从张开快速握拳 → 算一次捏合（时限 400ms，避免慢慢握拳也算）
-    if (fist && c.openAt > 0 && now - c.openAt < 400) {
-      c.openAt = 0;
+    if (gap < 1.5 && c.far && now - c.farAt < 800) {
+      c.far = false;
       c.hits.push(now);
       while (c.hits.length && now - c.hits[0] > 1000) c.hits.shift();
       if (c.hits.length >= 2 && now - c.firedAt > 1500) {
         c.firedAt = now;
         c.hits = [];
-        c.openAt = 0;
         this.emitted = 'clap';
         this.lastEmitAt.clap = now;
         this._flashBadge();
@@ -438,7 +504,7 @@ export class Gesture {
       return;
     }
     if (raw === this.emitted) return;
-    if (this.candidateFrames < 3 || now - this.candidateAt < 90) return;
+    if (this.candidateFrames < 2 || now - this.candidateAt < 60) return;
     if (now - (this.lastEmitAt[raw] || 0) < 850) return;
 
     this.emitted = raw;

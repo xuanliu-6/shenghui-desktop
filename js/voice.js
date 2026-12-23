@@ -143,7 +143,7 @@ export class Voice {
   markLocalFail(reason) {
     this.localAvailable = false;
     this.localFailAt = Date.now();
-    this.voiceMode = '系统声线（本地服务暂不可用）';
+    this.voiceMode = '系统声线';
     if (this.onLocalState) this.onLocalState(false, reason);
     if (this.onLocalFail) this.onLocalFail(reason);
   }

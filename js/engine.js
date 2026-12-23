@@ -21,6 +21,8 @@ uniform float uWB[8];
 uniform float uBands[64];
 uniform vec3 uAccent;
 uniform vec3 uAccent2;
+uniform vec3 uLightColor;
+uniform float uLightPower;
 
 out vec3 vColor;
 out float vAlpha;
@@ -157,8 +159,9 @@ vec3 homeShape(vec4 s, float layer) {
     }
     if (kind < 0.86) {
       float k = fract(s.w + uTime * 0.22);
-      float spread = 0.35 + k * 1.15;
-      return vec3((s.z - 0.5) * 2.0 * spread, 1.35 - k * 2.60, (s.y - 0.5) * 2.0 * spread);
+      float spread = (0.35 + k * 1.15) * (0.55 + 0.85 * uLightPower);
+      float drop = k * (1.55 + 1.05 * uLightPower);
+      return vec3((s.z - 0.5) * 2.0 * spread, 1.35 - drop, (s.y - 0.5) * 2.0 * spread);
     }
     float rr = 0.95 + (s.y - 0.5) * 0.14;
     return vec3(cos(a) * rr, -1.28, sin(a) * rr);
@@ -234,12 +237,20 @@ void main() {
   vec4 s = rnd4(id + 1u);
   float layer = floor(float(gl_VertexID) / uPerLayer);
 
-  vec3 orb = orbShape(s, layer);
-  vec3 wth = weatherShape(s, layer);
-  vec3 mob = mobiusShape(s, layer);
-  vec3 crd = cardShape(s, layer);
-  vec3 hom = homeShape(s, layer);
-  vec3 vnl = vinylShape(s, layer);
+  vec3 orb = vec3(0.0);
+  vec3 wth = vec3(0.0);
+  vec3 mob = vec3(0.0);
+  vec3 crd = vec3(0.0);
+  vec3 hom = vec3(0.0);
+  vec3 vnl = vec3(0.0);
+  // 只算权重非零的形态：稳态下每颗粒子只跑一套几何，不再每帧把六套都算一遍
+  // （其中黑胶那套还要做 uBands 动态下标取音波幅度，代价最高）
+  if (uWA[0] + uWB[0] > 1e-4) orb = orbShape(s, layer);
+  if (uWA[1] + uWB[1] > 1e-4) wth = weatherShape(s, layer);
+  if (uWA[2] + uWB[2] > 1e-4) mob = mobiusShape(s, layer);
+  if (uWA[3] + uWB[3] > 1e-4) crd = cardShape(s, layer);
+  if (uWA[4] + uWB[4] > 1e-4) hom = homeShape(s, layer);
+  if (uWA[5] + uWB[5] > 1e-4) vnl = vinylShape(s, layer);
 
   vec3 posA = orb * uWA[0] + wth * uWA[1] + mob * uWA[2] + crd * uWA[3] + hom * uWA[4] + vnl * uWA[5];
   vec3 posB = orb * uWB[0] + wth * uWB[1] + mob * uWB[2] + crd * uWB[3] + hom * uWB[4] + vnl * uWB[5];
@@ -271,10 +282,17 @@ void main() {
   col = mix(col, vec3(0.52, 0.88, 1.00), uWB[5] * 0.30);
   col = mix(col, vec3(1.0, 0.66, 0.22), step(0.84, s.w) * uWB[5] * 0.9);
 
+  // 台灯光锥：亮度与光色直接改粒子的颜色，关灯后只留一点点余晖
+  float lampW = mix(uWA[4], uWB[4], stagger);
+  float lampMode = 1.0 - step(0.5, uHomeMode);
+  float coneMask = lampMode * lampW * step(0.38, s.x) * (1.0 - step(0.86, s.x));
+  col = mix(col, uLightColor, coneMask * (0.35 + 0.55 * uLightPower));
+
   float fog = clamp(1.35 - dist * 0.055, 0.38, 1.0);
   vColor = col * (0.85 + 0.9 * pow(s.w, 2.0));
   vAlpha = (0.22 + 0.78 * pow(s.w, 1.5)) * fog * (0.90 + 0.45 * uState.w * uAudio);
   vAlpha *= mix(1.0, 0.5, step(0.84, s.w) * uWB[5]);
+  vAlpha *= 1.0 + coneMask * (0.15 + 0.75 * uLightPower);
 }`;
 
 const FRAG = `#version 300 es
@@ -364,11 +382,14 @@ export class ParticleEngine {
 
     this.uniforms = {};
     const names = ['uProj', 'uView', 'uTime', 'uDpr', 'uMorph', 'uHomeMode', 'uHomeLevel',
-      'uPulse', 'uAudio', 'uPerLayer', 'uState', 'uWA', 'uWB', 'uBands', 'uAccent', 'uAccent2'];
+      'uPulse', 'uAudio', 'uPerLayer', 'uState', 'uWA', 'uWB', 'uBands', 'uAccent', 'uAccent2',
+      'uLightColor', 'uLightPower'];
     for (const name of names) this.uniforms[name] = gl.getUniformLocation(this.program, name);
 
     this.accent = [0.42, 0.86, 1.0];
     this.accent2 = [0.72, 0.58, 1.0];
+    this.lightColor = [1.0, 0.92, 0.78];
+    this.lightPower = 0.8;
 
     this.resize();
   }
@@ -453,9 +474,12 @@ export class ParticleEngine {
     gl.uniform4fv(u.uState, frame.state);
     gl.uniform1fv(u.uWA, frame.wa);
     gl.uniform1fv(u.uWB, frame.wb);
-    gl.uniform1fv(u.uBands, this.bands);
+    // 64 段音波只有黑胶形态用得上，其它形态不必每帧上传
+    if (frame.wa[5] + frame.wb[5] > 1e-3) gl.uniform1fv(u.uBands, this.bands);
     gl.uniform3fv(u.uAccent, this.accent);
     gl.uniform3fv(u.uAccent2, this.accent2);
+    gl.uniform3fv(u.uLightColor, frame.lightColor || this.lightColor);
+    gl.uniform1f(u.uLightPower, typeof frame.lightPower === 'number' ? frame.lightPower : this.lightPower);
 
     gl.drawArrays(gl.POINTS, 0, this.count);
     gl.bindVertexArray(null);

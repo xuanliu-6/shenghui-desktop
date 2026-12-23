@@ -7,6 +7,7 @@ import { Memory } from './memory.js';
 import { Brain } from './brain.js';
 import { Hud } from './hud.js';
 import { Gesture } from './gesture.js';
+import { Reminders } from './reminder.js';
 
 const $ = (sel) => document.querySelector(sel);
 
@@ -14,8 +15,10 @@ const memory = new Memory();
 const stage = new Stage();
 const hud = new Hud();
 const voice = new Voice();
-const brain = new Brain({ memory, hud });
+const reminders = new Reminders();
+const brain = new Brain({ memory, hud, reminders });
 const gesture = new Gesture();
+const sessionStart = performance.now();
 
 let engine = null;
 try {
@@ -39,6 +42,43 @@ stage.on('morphDone', () => hud.setMorphLabel('已就位'));
 
 hud.setProfile(memory.profile, memory.items.length);
 hud.setState('idle');
+// 天气默认城市跟着永驻画像走：用户说过「我在杭州」，就不用再问一次
+hud.defaultCity = () => memory.profile.city;
+
+/* ---------------- 台灯灯光：HUD ↔ 粒子 ---------------- */
+function applyStageLight(light, rgb) {
+  stage.setLight({ power: light.on ? light.brightness : 0.08, color: rgb });
+}
+
+hud.onLightChange = (light, rgb) => applyStageLight(light, rgb);
+hud.setHome('lamp', hud.light.on, true);         // 沿用上次的开关状态，不切场景
+stage.setHome(0, hud.light.on ? 1 : 0);
+applyStageLight(hud.light, hud.lightRGB());
+
+/* ---------------- 宿舍提醒器 ---------------- */
+hud.onReminderRemove = (id) => {
+  reminders.remove(id);
+  hud.setReminders(reminders.items);
+  hud.toast('这条提醒已删除');
+};
+
+hud.onLightsOutChange = (minutes) => {
+  reminders.setLightsOut(minutes);
+  const hh = String(Math.floor(minutes / 60)).padStart(2, '0');
+  const mm = String(minutes % 60).padStart(2, '0');
+  hud.toast(`熄灯时间改成 ${hh}:${mm}`);
+};
+
+hud.setReminders(reminders.items);
+reminders.on('countdown', ({ remainingMs, time }) => hud.setCountdown(remainingMs, time));
+reminders.on('fire', ({ label, time }) => {
+  engine.kickPulse();
+  hud.toast(`${time} · ${label}`);
+  hud.addMsg('system', `提醒：${label}（${time}）`);
+  voice.speak(`${time}，${label}`);
+  if (stage.target !== 'listening') stage.setState('speaking');
+});
+reminders.start();
 
 /* ---------------- 画质档位：高画质 3 万 / 流畅 1.8 万 ---------------- */
 // 界面上的「3 万粒子」始终是上限与宣传值，切到流畅只改实际绘制数量。
@@ -204,6 +244,49 @@ async function handleUser(text) {
   }
 }
 
+/* ---------------- 电脑状态（仅浏览器可见信息） ---------------- */
+function formatSession(ms) {
+  const total = Math.max(0, Math.floor(ms / 1000));
+  return `${Math.floor(total / 60)} 分 ${String(total % 60).padStart(2, '0')} 秒`;
+}
+
+async function collectSystemInfo() {
+  const rows = [];
+  try {
+    const gl = engine.gl;
+    const ext = gl.getExtension('WEBGL_debug_renderer_info');
+    const renderer = ext ? gl.getParameter(ext.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER);
+    const vendor = ext ? gl.getParameter(ext.UNMASKED_VENDOR_WEBGL) : gl.getParameter(gl.VENDOR);
+    rows.push(['GPU 渲染器', renderer || '浏览器未开放']);
+    rows.push(['GPU 厂商', vendor || '浏览器未开放']);
+  } catch (err) {
+    rows.push(['GPU 渲染器', '浏览器未开放']);
+  }
+  rows.push(['CPU 逻辑核心', navigator.hardwareConcurrency ? `${navigator.hardwareConcurrency} 线程` : '浏览器未开放']);
+  rows.push(['设备内存', navigator.deviceMemory ? `≥ ${navigator.deviceMemory} GB` : '浏览器未开放']);
+  try {
+    if (navigator.getBattery) {
+      const battery = await navigator.getBattery();
+      rows.push(['电池', `${Math.round(battery.level * 100)}%${battery.charging ? ' · 充电中' : ''}`]);
+    } else {
+      rows.push(['电池', '浏览器未开放']);
+    }
+  } catch (err) {
+    rows.push(['电池', '浏览器未开放']);
+  }
+  const conn = navigator.connection || navigator.mozConnection || navigator.webkitConnection;
+  rows.push(['网络类型', conn
+    ? `${conn.effectiveType || '未知'}${conn.downlink ? ` · 下行约 ${conn.downlink} Mb/s` : ''}${conn.saveData ? ' · 省流' : ''}`
+    : '浏览器未开放']);
+  rows.push(['屏幕分辨率', `${screen.width} × ${screen.height}`]);
+  rows.push(['设备像素比', String(window.devicePixelRatio || 1)]);
+  rows.push(['渲染帧率', `${Math.round(hud.fps || 0)} FPS`]);
+  rows.push(['粒子数', engine.count.toLocaleString('en-US')]);
+  rows.push(['画质档位', `${Math.round(engine.pixelScale * 100)}%`]);
+  rows.push(['会话时长', formatSession(performance.now() - sessionStart)]);
+  return rows;
+}
+
 /* ---------------- 麦克风 / 声线 ---------------- */
 $('#micBtn').addEventListener('click', async () => {
   if (voice.micOn) {
@@ -242,6 +325,7 @@ $('#gestureBtn').addEventListener('click', async () => {
 
 gesture.on('status', ({ active }) => hud.setGesture(active));
 gesture.on('error', (err) => hud.toast(`手势帧处理异常：${err.message}`));
+gesture.on('preview', ({ label }) => hud.toast(`手势预览：${label}`));
 
 gesture.on('gesture', (name) => {
   switch (name) {
@@ -258,7 +342,7 @@ gesture.on('gesture', (name) => {
       const order = ['orbit', 'weather', 'search', 'home', 'vinyl', 'mobius'];
       const next = order[(order.indexOf(stage.scene) + 1) % order.length];
       hud.openScene(next);
-      if (next === 'weather' && !hud.lastWeather) hud.weather(memory.profile.city || '上海');
+      if (next === 'weather' && !hud.lastWeather) hud.weather();
       hud.toast(`✌️ 剪刀手 · 形态切到${$('#sceneName').textContent}`);
       break;
     }
@@ -277,6 +361,25 @@ gesture.on('gesture', (name) => {
     case 'thumbsUp':
       engine.kickPulse();
       hud.toast('👍 竖大拇指 · 今天的状态很适合做演示');
+      break;
+    case 'digit1': {
+      const input = $('#chatInput');
+      const keyword = input.value.trim() || '人工智能';
+      input.value = '';
+      hud.toast(`☝️ 数字 1 · 搜索「${keyword}」`);
+      hud.openScene('search');
+      hud.search(keyword);
+      break;
+    }
+    case 'digit3':
+      hud.toast('3️⃣ 数字 3 · 查天气');
+      hud.weather();
+      break;
+    case 'digit4':
+      hud.toast('4️⃣ 数字 4 · 电脑状态');
+      collectSystemInfo()
+        .then((rows) => hud.renderSystem(rows))
+        .catch(() => hud.toast('电脑状态读取失败'));
       break;
     case 'clap':
       engine.kickPulse();
@@ -397,7 +500,7 @@ $('#settingsSave').addEventListener('click', () => {
     // 实测 /health 通过才宣布接入，失败则如实显示系统声线
     voice.probeLocal().then((ok) => {
       hud.setVoiceMode(voice.voiceMode);
-      hud.toast(ok ? '已接入本地神经声线' : '本地服务未就绪，已用系统声线兜底');
+      hud.toast(ok ? '已接入本地神经声线' : '当前使用系统声线（可在设置里填入本地声线地址）');
     });
   } else {
     localStorage.removeItem('axuan.tts');
@@ -411,7 +514,7 @@ $('#settingsSave').addEventListener('click', () => {
 document.querySelectorAll('.scene-btn').forEach((btn) => {
   btn.addEventListener('click', () => {
     if (btn.dataset.scene === 'weather' && !hud.lastWeather) {
-      hud.weather(memory.profile.city || '上海');
+      hud.weather();
     }
   });
 });
@@ -521,7 +624,7 @@ document.addEventListener('visibilitychange', () => {
 /* ---------------- 开场 ---------------- */
 hud.addMsg('assistant', '我是盛惠。三万颗粒子已经就位——说「叫我某某」「我在杭州」，或者直接问我天气。');
 hud.setVoiceMode('系统声线');
-$('#voiceHint').textContent = '浏览器内用系统合成声线兜底（离线可用）；接入本地神经声线服务后会自动切换。';
+$('#voiceHint').textContent = '当前为系统声线：浏览器内置合成，离线可用；在下方「语言模型接入」里填本地声线地址即可切换。';
 // 启动时静默探测一次：只有实测通过才切换界面，不信任 localStorage 里的旧地址
 if (voice.localEndpoint) {
   voice.probeLocal().then((ok) => {
@@ -544,4 +647,4 @@ hud.setLatency(0);
 requestAnimationFrame(frame);
 
 // 方便赛后调试
-window.__axuan = { engine, stage, voice, memory, brain, hud, gesture, handleUser };
+window.__axuan = { engine, stage, voice, memory, brain, hud, gesture, reminders, handleUser };

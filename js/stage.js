@@ -36,7 +36,21 @@ export class Stage {
 
     this.homeMode = 0;
     this.homeLevel = 0;
+
+    // 台灯灯光：亮度 0-1 与光色 RGB，直接喂给粒子着色器
+    this.lightPower = 0.8;
+    this.lightColor = [1.0, 0.92, 0.78];
+
     this.listeners = {};
+  }
+
+  setLight({ power, color } = {}) {
+    if (typeof power === 'number' && Number.isFinite(power)) {
+      this.lightPower = Math.max(0, Math.min(1, power));
+    }
+    if (Array.isArray(color) && color.length === 3) {
+      this.lightColor = color.map((v) => Math.max(0, Math.min(1, Number(v) || 0)));
+    }
   }
 
   on(name, fn) {
@@ -146,6 +160,8 @@ export class Stage {
       wb: this.wb,
       homeMode: this.homeMode,
       homeLevel: this.homeLevel,
+      lightPower: this.lightPower,
+      lightColor: this.lightColor,
     };
   }
 }

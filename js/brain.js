@@ -20,9 +20,10 @@ function adviceFor(code, temp) {
 }
 
 export class Brain {
-  constructor({ memory, hud }) {
+  constructor({ memory, hud, reminders }) {
     this.memory = memory;
     this.hud = hud;
+    this.reminders = reminders || null;
   }
 
   llmConfig() {
@@ -45,7 +46,7 @@ export class Brain {
         if (value && !CITY_STOP.test(value)) return value;
       }
     }
-    return this.memory.profile.city || '上海';
+    return this.memory.profile.city || '';
   }
 
   extractQuery(text) {
@@ -55,12 +56,107 @@ export class Brain {
       .trim();
   }
 
+  cnNumber(raw) {
+    const map = { 零: 0, 一: 1, 二: 2, 两: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9, 十: 10 };
+    const s = String(raw || '').trim();
+    if (!s) return null;
+    if (/^\d+$/.test(s)) return Number(s);
+    if (s === '十') return 10;
+    if (s.length === 1) return Object.prototype.hasOwnProperty.call(map, s) ? map[s] : null;
+    if (s.length === 2 && s[0] === '十') return 10 + (map[s[1]] ?? 0);
+    if (s.length === 2 && s[1] === '十') return (map[s[0]] ?? 0) * 10;
+    if (s.length === 3 && s[1] === '十') return (map[s[0]] ?? 0) * 10 + (map[s[2]] ?? 0);
+    return null;
+  }
+
+  /** 把「11 点熄灯」「晚上 9 点交作业」「10 分钟后」解析成具体时间 */
+  parseReminder(text) {
+    const t = String(text || '').replace(/\s+/g, '');
+    const labelOf = () => t
+      .replace(/(\d+|[零一二两三四五六七八九十]{1,3})[点时](半|\d{1,2}分?)?/g, '')
+      .replace(/(半(?:个)?|(\d+)\s*个?)小时(?:以?后|后)/g, '')
+      .replace(/(\d+)\s*分钟(?:以?后|后)/g, '')
+      .replace(/(盛惠|提醒我一下|提醒我|提醒一下|提醒|叫我|闹钟|记得|帮我|帮忙|请你|请|一下|今天|明天|后天|晚上|晚间|夜里|今晚|早上|早晨|上午|下午|傍晚|凌晨|在|要|去|该|点)/g, '')
+      .replace(/[，,。.！!？?\s]+/g, '')
+      .trim()
+      .slice(0, 18);
+
+    const relative = (deltaMin) => {
+      const at = new Date(Date.now() + deltaMin * 60000);
+      return { hh: at.getHours(), mm: at.getMinutes(), label: labelOf() || '提醒', relative: true, deltaMin };
+    };
+
+    let m = t.match(/(\d+)\s*分钟(?:以?后|后)/);
+    if (m) return relative(Number(m[1]));
+    if (/半(?:个)?小时(?:以?后|后)/.test(t)) return relative(30);
+    m = t.match(/(\d+)\s*个?小时(?:以?后|后)/);
+    if (m) return relative(Number(m[1]) * 60);
+
+    m = t.match(/([零一二两三四五六七八九十]{1,3}|\d{1,2})[点时](半|\d{1,2}分?)?/);
+    if (!m) return null;
+    let hh = this.cnNumber(m[1]);
+    if (hh === null || hh > 24) return null;
+    let mm = 0;
+    if (m[2] === '半') mm = 30;
+    else if (m[2] && /\d/.test(m[2])) mm = Math.min(59, Number(m[2].replace(/分/, '')));
+
+    const evening = /下午|晚上|晚间|夜里|今晚|傍晚|夜/.test(t);
+    const morning = /早上|早晨|上午|凌晨|清早/.test(t);
+    if (evening && hh < 12) hh += 12;
+    if (morning && hh === 12) hh = 0;
+    if (!evening && !morning) {
+      if (hh >= 8 && hh <= 11 && /熄灯|睡觉|睡|晚安/.test(t)) hh += 12;
+      else if (hh < 8) hh += 12;
+    }
+    if (hh >= 24) hh -= 24;
+    return { hh, mm, label: labelOf() || '提醒', relative: false };
+  }
+
+  /** 灯光指令 → 亮度 / 色温 / 预设 */
+  parseLightOps(text) {
+    const t = String(text || '');
+    if (/学习/.test(t)) return { preset: 'study' };
+    if (/睡前|睡觉|晚安/.test(t)) return { preset: 'sleep' };
+    if (/影院|电影/.test(t)) return { preset: 'cinema' };
+
+    const ops = {};
+    const pct = t.match(/(\d{1,3})\s*[%％]/);
+    const cheng = t.match(/([一二三四五六七八九十半])\s*成/);
+    const chengMap = { 一: 0.1, 二: 0.2, 三: 0.3, 四: 0.4, 五: 0.5, 六: 0.6, 七: 0.7, 八: 0.8, 九: 0.9, 十: 1, 半: 0.5 };
+    if (pct) ops.brightness = Math.min(1, Math.max(0.04, Number(pct[1]) / 100));
+    else if (cheng) ops.brightness = chengMap[cheng[1]];
+    else if (/最亮|满亮|全亮/.test(t)) ops.brightness = 1;
+    else if (/最暗|全暗/.test(t)) ops.brightness = 0.1;
+    else if (/一半|半亮/.test(t)) ops.brightness = 0.5;
+    else if (/(亮|明)(一点|一些|点)|再亮|亮些/.test(t)) ops.brightnessDelta = 0.12;
+    else if (/(暗|低)(一点|一些|点)|再暗|调暗|暗些/.test(t)) ops.brightnessDelta = -0.12;
+
+    const kelvin = t.match(/(\d{4})\s*k/i);
+    if (kelvin) ops.tempK = Number(kelvin[1]);
+    else if (/暖(一点|一些|点)?|暖黄|偏暖|暖光/.test(t)) ops.tempDelta = -600;
+    else if (/冷(一点|一些|点)?|冷白|偏冷|白一点|更白/.test(t)) ops.tempDelta = 600;
+    return ops;
+  }
+
+  describeLight(light, before) {
+    const bits = [];
+    if (Math.abs(light.brightness - before.brightness) > 0.001) bits.push(`亮度 ${Math.round(light.brightness * 100)}%`);
+    if (light.tempK !== before.tempK) bits.push(`色温 ${light.tempK}K`);
+    if (light.color !== before.color) bits.push(`光色换成${this.hud.lightLabel()}`);
+    if (!bits.length) bits.push(`现在亮度 ${Math.round(light.brightness * 100)}%、色温 ${light.tempK}K`);
+    return `好，${bits.join('、')}。光锥已经跟着变了。`;
+  }
+
   parseIntent(text) {
     const t = text.trim();
+    if (/提醒|闹钟|叫我/.test(t) && /点|分钟|小时|后/.test(t)) return 'reminder';
     if (/天气|气温|温度|下雨|下雪|带伞/.test(t)) return 'weather';
     if (/你是谁|你叫什么|介绍.*自己|你是做什么的/.test(t) && t.length < 26) return 'intro';
     if (/搜索|搜一下|搜搜|查一下|查查|百科|是什么|是谁/.test(t)) return 'search';
     if (/(开|关|打开|关闭|启动|停止|拉|合|放|播)(灯|空调|窗帘|音响|音乐|歌)/.test(t) || /全开|全关/.test(t)) return 'home';
+    if (/(灯|亮度|色温)/.test(t) && /(调|亮|暗|暖|冷|色温|成|[%％]|最|开|关)/.test(t)) return 'light';
+    if (/(学习|睡前|影院)(模式|场景)/.test(t)) return 'light';
+    if (/(亮|暗)(一点|一些|点)|再亮|再暗|调亮|调暗|最亮|最暗/.test(t)) return 'light';
     if (/我叫什么|我的名字|我叫啥|我是谁|你叫我什么/.test(t)) return 'memory-name';
     if (/我在哪|我住哪|我的城市|我在哪个城市/.test(t)) return 'memory-city';
     if (/清空记忆|忘掉|删除记忆|忘记我/.test(t)) return 'memory-clear';
@@ -80,6 +176,10 @@ export class Brain {
     if (intent === 'weather') {
       const city = this.extractCity(text);
       const data = await this.hud.weather(city);
+      if (!data) {
+        yield* this.typeOut('我还不知道你在哪座城市。说一句「我在杭州」，我就按那儿给你报天气。', signal);
+        return;
+      }
       const lead = name ? `${name}，` : '';
       const line = `${lead}${data.city}现在${data.text}，${data.temp} 度，体感 ${data.feels} 度。${adviceFor(data.code, data.temp)}`
         + (data.live ? '' : '（联网没通，先用本地示例给你撑着。）');
@@ -126,6 +226,45 @@ export class Brain {
         speaker: on ? '音响开始播放，黑胶那 64 段音波也跳起来了。' : '音乐停了。',
       }[target.id];
       yield* this.typeOut(`${target.label}${on ? '已打开' : '已关闭'}。${flavor}`, signal);
+      return;
+    }
+
+    if (intent === 'light') {
+      const ops = this.parseLightOps(text);
+      if (ops.preset) {
+        const preset = this.hud.applyLightPreset(ops.preset);
+        if (!preset) {
+          yield* this.typeOut('这个预设还没配好，面板上那三个按钮也能切。', signal);
+          return;
+        }
+        yield* this.typeOut(`切到${preset.label}：亮度 ${Math.round(preset.brightness * 100)}%，光色${this.hud.lightLabel()}。粒子光锥已经换过去了。`, signal);
+        return;
+      }
+      const before = { ...this.hud.light };
+      const after = this.hud.adjustLight(ops);
+      if (!after) {
+        yield* this.typeOut('灯没调成，面板上的滑杆一样能用。', signal);
+        return;
+      }
+      yield* this.typeOut(this.describeLight(after, before), signal);
+      return;
+    }
+
+    if (intent === 'reminder') {
+      const parsed = this.parseReminder(text);
+      if (!parsed) {
+        yield* this.typeOut('时间没听清。说「提醒我 11 点熄灯」或者「20 分钟后提醒我收衣服」都行。', signal);
+        return;
+      }
+      if (!this.reminders) {
+        yield* this.typeOut('提醒器还没就绪，稍后再试一次。', signal);
+        return;
+      }
+      const item = this.reminders.add(parsed.label, parsed.hh, parsed.mm);
+      this.hud.setReminders(this.reminders.items);
+      const time = `${String(item.hh).padStart(2, '0')}:${String(item.mm).padStart(2, '0')}`;
+      const when = parsed.relative ? `${parsed.deltaMin} 分钟后，也就是 ${time}` : `每天 ${time}`;
+      yield* this.typeOut(`记下了：${when} 提醒你${item.label}。到点会闪一下粒子再念出来。`, signal);
       return;
     }
 

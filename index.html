@@ -27,7 +27,7 @@
   <div class="stats">
     <div class="stat"><b id="fps">--</b><span>FPS</span></div>
     <div class="stat"><b id="particleCount">30,000</b><span>粒子</span></div>
-    <div class="stat"><b id="latency">--</b><span>打断延迟 ms</span></div>
+    <div class="stat"><b id="latency">待测</b><span>打断延迟</span></div>
     <div class="stat"><b id="sceneName">星轨</b><span>当前形态</span></div>
   </div>
 </header>
@@ -45,7 +45,7 @@
     <button id="micBtn" class="wide-btn">开启麦克风 · 随时插话</button>
     <button id="gestureBtn" class="wide-btn gesture-btn">开启手势 · 本地识别</button>
     <div class="kv"><span>声学检测窗口</span><b>10.7 ms</b></div>
-    <div class="kv"><span>最近一次打断</span><b id="latencyMini">-- ms</b></div>
+    <div class="kv"><span>最近一次打断</span><b id="latencyMini">待测</b></div>
     <div class="kv"><span>手势状态</span><b id="gestureState">未开启</b></div>
     <p class="hint">回答到一半直接开口，VAD 命中后立刻停声、切换新话题。</p>
     <p class="hint">手势识别在本地运行，摄像头画面不上传、不录制；没有摄像头时按钮和键盘照常可用。</p>
@@ -71,7 +71,7 @@
       </button>
     </div>
     <button id="voiceTest" class="ghost-btn">试听当前声线</button>
-    <p class="hint" id="voiceHint">浏览器内用系统合成声线做实时兜底；接入本地神经克隆后自动切换。</p>
+    <p class="hint" id="voiceHint">当前为系统声线：浏览器内置合成，离线可用；接入本地声线服务后自动切换。</p>
   </section>
 </aside>
 
@@ -111,6 +111,24 @@
     </div>
   </section>
 
+  <section class="block" id="reminderBlock">
+    <div class="block-title"><span>宿舍提醒</span><em id="reminderCount">0 条</em></div>
+    <div class="countdown">
+      <svg id="countdownRing" viewBox="0 0 96 96" aria-label="熄灯倒计时">
+        <circle class="ring-bg" cx="48" cy="48" r="40" />
+        <circle class="ring-fg" id="countdownArc" cx="48" cy="48" r="40" />
+        <circle class="ring-handle" id="countdownHandle" cx="48" cy="8" r="4.5" />
+      </svg>
+      <div class="countdown-text">
+        <span id="countdownLabel">距熄灯还有</span>
+        <b id="countdownValue">--</b>
+        <em id="lightsOutAt">23:00</em>
+      </div>
+    </div>
+    <p class="hint">拖动圆环改熄灯时间；到点会闪一次粒子并念出来。</p>
+    <div class="reminder-list" id="reminderList"></div>
+  </section>
+
   <details class="block settings">
     <summary>语言模型接入（可选）</summary>
     <p class="hint">不填也能完整运行：默认走本地意图大脑。填 DeepSeek / OpenAI 兼容接口后走流式大模型。</p>
@@ -118,12 +136,13 @@
     <input id="settingsModel" placeholder="模型名，如 deepseek-chat" />
     <input id="settingsKey" type="password" placeholder="API Key（只存本机）" />
     <input id="settingsTts" placeholder="本地克隆 TTS 地址（可选，如 http://127.0.0.1:9880/tts）" />
+    <p class="hint">不填本地地址时用的是「系统声线」：浏览器自带的语音合成，离线可用，不需要额外安装任何东西。</p>
     <button id="settingsSave" class="ghost-btn">保存</button>
   </details>
 </aside>
 
 <section class="hud-card weather-card" id="weatherCard" hidden>
-  <div class="hud-head"><span id="weatherCity">上海</span><em id="weatherTag">实时</em></div>
+  <div class="hud-head"><span id="weatherCity">待定位</span><em id="weatherTag">待取回</em></div>
   <div class="weather-main">
     <div class="temp"><b id="weatherTemp">--</b><i>°C</i></div>
     <div class="weather-desc">
@@ -136,6 +155,12 @@
 
 <section class="search-cards" id="searchCards" hidden></section>
 
+<section class="hud-card system-card" id="systemCard" hidden>
+  <div class="hud-head"><span>电脑状态 · 浏览器可见信息</span><em id="systemClose">收起</em></div>
+  <div class="system-grid" id="systemGrid"></div>
+  <p class="system-note">浏览器沙箱读不到真实 CPU / 内存占用，以上为浏览器与 GPU 暴露的近似信息，不做估算填充。</p>
+</section>
+
 <section class="hud-card home-panel" id="homePanel" hidden>
   <div class="hud-head"><span>智能家居 · 粒子联动</span><em id="homeHint">全部离线模拟</em></div>
   <div class="device-grid" id="deviceGrid">
@@ -143,6 +168,29 @@
     <button class="device" data-device="ac" data-on="0"><i>风</i><b>空调</b><span>关</span></button>
     <button class="device" data-device="curtain" data-on="0"><i>帘</i><b>窗帘</b><span>合</span></button>
     <button class="device" data-device="speaker" data-on="0"><i>音</i><b>音响</b><span>停</span></button>
+  </div>
+  <div class="light-console" id="lightConsole">
+    <div class="light-row">
+      <label for="lightBrightness">亮度</label>
+      <input id="lightBrightness" type="range" min="8" max="100" step="1" value="80" />
+      <b id="lightBrightnessText">80%</b>
+    </div>
+    <div class="light-row">
+      <label for="lightTemp">色温</label>
+      <input id="lightTemp" type="range" min="2700" max="6500" step="50" value="5000" />
+      <b id="lightTempText">5000K</b>
+    </div>
+    <div class="light-row">
+      <label for="lightColor">颜色</label>
+      <input id="lightColor" type="color" value="#ffffff" />
+      <b id="lightColorText">暖白</b>
+    </div>
+    <div class="light-presets" id="lightPresets">
+      <button data-preset="study" class="active">学习 5000K</button>
+      <button data-preset="sleep">睡前 2700K</button>
+      <button data-preset="cinema">影院 低亮</button>
+    </div>
+    <p class="hint" id="lightHint">光锥的亮度、色温、颜色直接由粒子承接；关掉台灯，光锥一起熄。</p>
   </div>
 </section>
 
@@ -174,7 +222,7 @@
   <div class="dock-note" id="dockNote">回车发送 · V 开关麦克风 · 1-4 切状态 · Q/W/E 切形态</div>
 </footer>
 
-<div class="interrupt-flash" id="interruptFlash"><b>已打断</b><span id="interruptMs">-- ms</span></div>
+<div class="interrupt-flash" id="interruptFlash"><b>已打断</b><span id="interruptMs">待测</span></div>
 <div class="toast" id="toast"></div>
 
 <script type="module" src="./js/app.js"></script>
