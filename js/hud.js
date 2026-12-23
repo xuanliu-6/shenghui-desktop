@@ -506,70 +506,82 @@ export class Hud {
     const asked = (city || '').trim();
     const target = asked || await this.resolveCity();
     if (!target) {
+      // 城市没定下来就把卡片复位，别让上一次的城市数据挂在那里冒充当前天气
+      $('#weatherCity').textContent = '待定位';
+      $('#weatherTag').textContent = '待取回';
+      $('#weatherTemp').textContent = '--';
+      $('#weatherText').textContent = '还没确定城市';
+      $('#weatherSub').textContent = '说一句「我在杭州」，或者直接问「北京天气」';
+      $('#weatherForecast').innerHTML = '';
+      this.lastWeather = null;
       this.toast('天气还差一个城市：说「我在杭州」，或者直接问我「北京天气」');
       const input = $('#chatInput');
       if (input) input.focus();
       return null;
     }
+    const stamp = new Date().toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false });
     $('#weatherCity').textContent = target;
     $('#weatherTag').textContent = '取回中';
     let data = null;
     try {
       const geo = await fetchJSON(`https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(target)}&count=1&language=zh&format=json`, 7000);
       const place = geo && geo.results && geo.results[0];
-      if (!place) throw new Error('城市未找到');
-      const forecastUrl = `https://api.open-meteo.com/v1/forecast?latitude=${place.latitude}&longitude=${place.longitude}`
-        + '&current=temperature_2m,relative_humidity_2m,apparent_temperature,weather_code,wind_speed_10m'
-        + '&daily=weather_code,temperature_2m_max,temperature_2m_min&forecast_days=3&timezone=auto';
-      const fc = await fetchJSON(forecastUrl, 8000);
-      const cur = fc.current;
-      data = {
-        live: true,
-        city: place.name || target,
-        temp: Math.round(cur.temperature_2m),
-        feels: Math.round(cur.apparent_temperature),
-        humidity: Math.round(cur.relative_humidity_2m),
-        wind: Math.round(cur.wind_speed_10m),
-        code: cur.weather_code,
-        text: WEATHER_TEXT[cur.weather_code] || '天气未知',
-        daily: (fc.daily.time || []).slice(0, 3).map((iso, i) => ({
-          label: i === 0 ? '今天' : i === 1 ? '明天' : '后天',
-          max: Math.round(fc.daily.temperature_2m_max[i]),
-          min: Math.round(fc.daily.temperature_2m_min[i]),
-          code: fc.daily.weather_code[i],
-        })),
-      };
+      // 城市名没解析对时如实报「城市未找到」，不要当成断网，更不要编一份示例天气
+      if (!place) {
+        data = { live: false, reason: 'city', city: target, updatedAt: stamp };
+      } else {
+        const forecastUrl = `https://api.open-meteo.com/v1/forecast?latitude=${place.latitude}&longitude=${place.longitude}`
+          + '&current=temperature_2m,relative_humidity_2m,apparent_temperature,weather_code,wind_speed_10m'
+          + '&daily=weather_code,temperature_2m_max,temperature_2m_min&forecast_days=3&timezone=auto';
+        const fc = await fetchJSON(forecastUrl, 8000);
+        const cur = fc.current;
+        data = {
+          live: true,
+          source: 'Open-Meteo',
+          updatedAt: stamp,
+          city: place.name || target,
+          temp: Math.round(cur.temperature_2m),
+          feels: Math.round(cur.apparent_temperature),
+          humidity: Math.round(cur.relative_humidity_2m),
+          wind: Math.round(cur.wind_speed_10m),
+          code: cur.weather_code,
+          text: WEATHER_TEXT[cur.weather_code] || '天气未知',
+          daily: (fc.daily.time || []).slice(0, 3).map((iso, i) => ({
+            label: i === 0 ? '今天' : i === 1 ? '明天' : '后天',
+            max: Math.round(fc.daily.temperature_2m_max[i]),
+            min: Math.round(fc.daily.temperature_2m_min[i]),
+            code: fc.daily.weather_code[i],
+          })),
+        };
+      }
     } catch (err) {
-      data = {
-        live: false,
-        city: target,
-        temp: 18,
-        feels: 17,
-        humidity: 56,
-        wind: 3,
-        code: 2,
-        text: '多云（离线示例）',
-        daily: [
-          { label: '今天', max: 21, min: 14, code: 2 },
-          { label: '明天', max: 23, min: 15, code: 1 },
-          { label: '后天', max: 19, min: 13, code: 61 },
-        ],
-      };
+      data = { live: false, reason: 'network', city: target, updatedAt: stamp };
     }
     this.renderWeather(data);
-    this.lastWeather = data;
+    // 失败不缓存：再点一次「天气」就会重试
+    this.lastWeather = data.live ? data : null;
     this.openScene('weather');
     return data;
   }
 
   renderWeather(d) {
     $('#weatherCity').textContent = d.city;
-    $('#weatherTag').textContent = d.live ? '实时联网' : '离线示例';
-    $('#weatherTemp').textContent = d.temp;
-    $('#weatherText').textContent = d.text;
-    $('#weatherSub').textContent = `体感 ${d.feels}° · 湿度 ${d.humidity}% · 风 ${d.wind}km/h`;
     const box = $('#weatherForecast');
     box.innerHTML = '';
+    if (!d.live) {
+      const noCity = d.reason === 'city';
+      $('#weatherTag').textContent = noCity ? '城市未找到' : '取回失败';
+      $('#weatherTemp').textContent = '--';
+      $('#weatherText').textContent = noCity ? '没找到这个城市' : '天气服务连不上';
+      $('#weatherSub').textContent = noCity
+        ? '换个说法，比如「北京天气」· 点场景里的「天气」可以重试'
+        : `Open-Meteo 没有响应 · ${d.updatedAt} 取回失败 · 点「天气」重试`;
+      return;
+    }
+    $('#weatherTag').textContent = `实时 · ${d.source}`;
+    $('#weatherTemp').textContent = d.temp;
+    $('#weatherText').textContent = d.text;
+    $('#weatherSub').textContent = `体感 ${d.feels}° · 湿度 ${d.humidity}% · 风 ${d.wind}km/h · ${d.updatedAt} 更新`;
     d.daily.forEach((day) => {
       const el = document.createElement('div');
       el.innerHTML = `<b>${day.label}</b><span>${day.max}° / ${day.min}°</span>`;
@@ -582,9 +594,11 @@ export class Hud {
     const keyword = (query || '').trim();
     if (!keyword) return [];
     let results = [];
+    let backend = '';
     try {
       // 相对路径：本地 serve.py 与静态托管子路径（GitHub Pages /<仓库名>/）都能命中；没有后端时走下面的兜底
       const data = await fetchJSON(`api/search?q=${encodeURIComponent(keyword)}`, 14000);
+      if (data && data.source) backend = data.source;
       if (data && Array.isArray(data.items) && data.items.length) {
         results = data.items.map((item) => ({
           title: item.title,
@@ -614,10 +628,14 @@ export class Hud {
       }
     }
     if (!results.length) {
+      // 静态托管（GitHub Pages）上的 api/search 只是个空桩，这里如实说明，不假装是网络问题
+      const staticHost = backend === 'static-hosting';
       results = [{
-        title: `${keyword} · 本地知识兜底`,
-        snippet: '联网检索没有拿到结果（可能是网络或跨域限制）。已切到本地兜底卡片，接入真实检索服务后这里会显示实时摘要。',
-        source: '本地兜底',
+        title: `${keyword} · 本地兜底`,
+        snippet: staticHost
+          ? '当前是网页版（静态托管），没有检索后端，只能给兜底卡片。用桌面版「盛惠」打开，检索会走必应实时结果。'
+          : '检索服务没有返回结果（本地服务未启动或暂时不可达）。启动本地服务后再问一次，就会显示实时摘要。',
+        source: staticHost ? '静态托管 · 无检索后端' : '本地兜底',
       }];
     }
     this.renderSearch(results);

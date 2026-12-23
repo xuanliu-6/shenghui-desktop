@@ -49,6 +49,11 @@ const THUMB_EXTEND_REACH = 0.86;
 const THUMB_EXTEND_UNFOLD = 0.98;
 const THUMB_FOLD_REACH = 0.76;
 
+// 推理限频：MediaPipe 在 WASM 里跑主线程，真机（Iris Xe）实测单次 send 约 19ms。
+// 摄像头约 30fps，每帧都推就等于每秒吃掉 60% 的主线程预算，实测帧率会从 144 掉到 50。
+// 手势动作本身很慢，10fps 的推理足够识别，剩下的帧预算留给粒子渲染。
+const INFER_MIN_GAP = 100;
+
 // 21 个关键点的骨架连线，用来在小窗预览上画关键点
 const CONNECTIONS = [
   [0, 1], [1, 2], [2, 3], [3, 4],
@@ -103,6 +108,7 @@ export class Gesture {
     // 鼓掌检测：双手腕距在短时间内骤减又分开，1 秒内两次算一次鼓掌
     this.clap = { far: false, farAt: 0, hits: [], firedAt: 0 };
     this.frameErrorShown = false;
+    this.lastInferAt = 0;
     this.previewMode = this._savedPreviewMode();
   }
 
@@ -176,6 +182,9 @@ export class Gesture {
     this.camera = new window.Camera(this.dom.video, {
       onFrame: async () => {
         if (!this.hands || !this.dom || this.dom.video.readyState < 2) return;
+        const now = performance.now();
+        if (now - this.lastInferAt < INFER_MIN_GAP) return;
+        this.lastInferAt = now;
         try {
           await this.hands.send({ image: this.dom.video });
         } catch (err) {

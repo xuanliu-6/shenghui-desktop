@@ -5,7 +5,31 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 const pick = (list) => list[Math.floor(Math.random() * list.length)];
 
-const CITY_STOP = /^(今天|明天|后天|现在|外面|这里|那里|本地|当前|一下|这个|那个|天气|气温)$/;
+const CITY_STOP = /^(今天|明天|后天|现在|外面|这里|那里|本地|当前|一下|这个|那个|天气|气温|怎么样|如何|好不|咋样)$/;
+
+// 常见城市词表：先从句子里认这些名字，认不出来才退到「X天气」句式。
+// 之前是纯正则抓「天气」前面 2-8 个字，实测「今天天气怎么样」会抓出「怎么样」、
+// 「北京今天天气」会抓出「北京今天」，拿去地理编码必然查不到，于是被当成「没联网」。
+const CITY_NAMES = [
+  '北京', '上海', '天津', '重庆', '广州', '深圳', '杭州', '南京', '苏州', '无锡',
+  '宁波', '温州', '合肥', '福州', '厦门', '泉州', '南昌', '济南', '青岛', '烟台',
+  '潍坊', '郑州', '洛阳', '武汉', '长沙', '株洲', '湘潭', '岳阳', '成都', '绵阳',
+  '贵阳', '昆明', '大理', '丽江', '南宁', '桂林', '海口', '三亚', '石家庄', '唐山',
+  '保定', '太原', '大同', '呼和浩特', '包头', '沈阳', '大连', '鞍山', '长春', '吉林',
+  '哈尔滨', '大庆', '齐齐哈尔', '西安', '咸阳', '宝鸡', '兰州', '西宁', '银川',
+  '乌鲁木齐', '拉萨', '香港', '澳门', '台北', '高雄', '东莞', '佛山', '珠海', '中山',
+  '惠州', '汕头', '江门', '湛江', '肇庆', '茂名', '清远', '韶关', '梅州', '揭阳',
+  '常州', '南通', '扬州', '徐州', '盐城', '泰州', '镇江', '绍兴', '嘉兴', '金华',
+  '台州', '湖州', '义乌', '芜湖', '蚌埠', '安庆', '黄山', '九江', '赣州', '上饶',
+  '淄博', '威海', '临沂', '济宁', '泰安', '日照', '开封', '新乡', '南阳', '许昌',
+  '宜昌', '襄阳', '荆州', '黄石', '衡阳', '常德', '郴州', '宜宾', '德阳', '南充',
+  '泸州', '遵义', '曲靖', '玉溪', '柳州', '北海', '天水', '酒泉', '克拉玛依', '喀什',
+  '延吉', '秦皇岛', '张家口', '承德', '沧州', '廊坊', '邯郸', '邢台', '运城', '临汾',
+  '鄂尔多斯', '赤峰', '丹东', '锦州', '营口', '盘锦', '牡丹江', '佳木斯', '潍坊',
+  '聊城', '德州', '菏泽', '枣庄', '宿迁', '连云港', '淮安', '滁州', '马鞍山', '铜陵',
+  '宣城', '衢州', '丽水', '舟山', '莆田', '漳州', '龙岩', '三明', '南平', '景德镇',
+  '萍乡', '鹰潭', '吉安', '宜春', '抚州', '孝感', '黄冈', '十堰', '荆门', '咸宁',
+].sort((a, b) => b.length - a.length);
 
 const SYSTEM_PROMPT = `你是「盛惠」，住在用户电脑里的全息粒子 AI 伴侣。说话温柔、简短、带一点俏皮，像熟悉的朋友。
 要求：中文口语，60 字以内，不要列表、不要 Markdown、不要解释自己是什么模型。`;
@@ -35,18 +59,27 @@ export class Brain {
   }
 
   extractCity(text) {
-    const patterns = [
-      /([\u4e00-\u9fa5]{2,8})(?:今天|明天)?(?:的)?(?:天气|气温|温度)/,
-      /(?:天气|气温|温度)[，,\s]*(?:在|是)?\s*([\u4e00-\u9fa5]{2,8})/,
-    ];
-    for (const rule of patterns) {
-      const m = text.match(rule);
-      if (m) {
-        const value = m[1].replace(/[的了呢啊吧呀]$/, '');
-        if (value && !CITY_STOP.test(value)) return value;
-      }
+    const t = String(text || '');
+
+    // 1) 明确说出「我在 / 我来自」时以用户说的为准
+    const own = t.match(/我(?:现在|家)?(?:在|住在|待在|生活在|来自)\s*([\u4e00-\u9fa5]{2,8}?)(?:市|上班|工作|生活|读书|上学|出差|[，,。！？\s]|$)/);
+    if (own) {
+      const value = own[1].replace(/[的了呢啊吧呀]$/, '');
+      if (value && !CITY_STOP.test(value)) return value;
     }
-    return this.memory.profile.city || '';
+
+    // 2) 句子里出现词表里的城市名，取最长的一个
+    for (const name of CITY_NAMES) {
+      if (t.includes(name)) return name;
+    }
+
+    // 3) 词表里没有的城市：只在「X天气 / X气温」句式里取，先剥掉时间词再判断
+    const m = t.match(/([\u4e00-\u9fa5]{2,4})(?:今天|明天|后天|现在)?(?:的)?(?:天气|气温|温度)/);
+    if (m) {
+      const value = m[1].replace(/(今天|明天|后天|现在|那里|这里|那边|这边|外面|的)/g, '');
+      if (value.length >= 2 && !CITY_STOP.test(value)) return value;
+    }
+    return '';
   }
 
   extractQuery(text) {
@@ -181,8 +214,15 @@ export class Brain {
         return;
       }
       const lead = name ? `${name}，` : '';
+      if (!data.live) {
+        // 失败就说失败的原因，不再编一份 18 度的假天气糊上去
+        yield* this.typeOut(data.reason === 'city'
+          ? `${lead}地图上没找到「${data.city}」这个城市。换个说法试试，比如「北京天气」。`
+          : `${lead}这会儿连不上天气服务（Open-Meteo 没响应），跟你的网络没关系，过一会儿再问我一次。`, signal);
+        return;
+      }
       const line = `${lead}${data.city}现在${data.text}，${data.temp} 度，体感 ${data.feels} 度。${adviceFor(data.code, data.temp)}`
-        + (data.live ? '' : '（联网没通，先用本地示例给你撑着。）');
+        + `（${data.source} · ${data.updatedAt} 更新）`;
       yield* this.typeOut(line, signal);
       yield* this.typeOut('天气已经挂到莫比乌斯环上转了一圈，你抬头看看。', signal);
       return;
@@ -192,6 +232,11 @@ export class Brain {
       const q = this.extractQuery(text) || text;
       const results = await this.hud.search(q);
       const first = results[0];
+      // 兜底卡片要如实说没查到实时结果，别说「我查到了」
+      if (first.source.indexOf('兜底') >= 0 || first.source.indexOf('静态托管') >= 0) {
+        yield* this.typeOut(`${first.title.split(' · ')[0]}这个我这边没有实时结果。${first.snippet}`, signal);
+        return;
+      }
       yield* this.typeOut(name ? `${name}，我查到了。` : '我查到了。', signal);
       yield* this.typeOut(`${first.title}：${first.snippet}`, signal);
       yield* this.typeOut(results.length > 1 ? `一共 ${results.length} 张卡片，左边还能继续问。` : '要更深的内容就告诉我关键词。', signal);

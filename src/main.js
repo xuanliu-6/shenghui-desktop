@@ -113,7 +113,10 @@ function tuneRendering() {
   app.commandLine.appendSwitch('ignore-gpu-blocklist');
   app.commandLine.appendSwitch('enable-gpu-rasterization');
   app.commandLine.appendSwitch('enable-zero-copy');
-  app.commandLine.appendSwitch('disable-frame-rate-limit');
+  // 注意：不要加 --disable-frame-rate-limit。加上之后 rAF 不再跟随屏幕垂直同步，
+  // 实测（Iris Xe 真机）会跑到约 1000fps，3 万粒子的全屏通道每秒画 1000 遍，
+  // 主线程任务占比 86%、样式重算 1085 次/秒，整台机器像卡住一样；
+  // 去掉后 rAF 锁回 144Hz，帧间隔稳定 6.9ms、零掉帧。
   // 本机同时有核显和独显时，Chromium 默认可能选核显（省电）。实测：
   //  - 不加标志：WebGL 落在 Intel Iris Xe（ANGLE D3D11）
   //  - 加 --force_high_performance_gpu：WebGL 落在 NVIDIA RTX 3060（ANGLE D3D11）
