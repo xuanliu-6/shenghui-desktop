@@ -127,7 +127,7 @@ export class Voice {
         if (data.status !== 'healthy') throw new Error('服务未就绪');
         this.localAvailable = true;
         this.localFailAt = 0;
-        this.voiceMode = '本地神经声线';
+        this.voiceMode = '云端合成声线';
         if (this.onLocalState) this.onLocalState(true, data.voices || null);
         return true;
       } catch (err) {
@@ -424,7 +424,7 @@ export class Voice {
   }
 
   async speakLocal(text) {
-    // 关键：Piper 服务的合成接口是 POST /synthesize，不是根路径
+    // 声线服务的合成接口是 POST /synthesize，不是根路径
     const endpoint = this.localEndpoint.replace(/\/$/, '');
     const token = this.speechToken;
     this.localController = new AbortController();

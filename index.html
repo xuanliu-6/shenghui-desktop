@@ -52,7 +52,7 @@
   </section>
 
   <section class="block">
-    <div class="block-title"><span>克隆声线</span><em id="voiceMode">系统声线</em></div>
+    <div class="block-title"><span>合成声线</span><em id="voiceMode">系统声线</em></div>
     <div class="voice-list" id="voiceList">
       <button class="voice-btn active" data-voice="elite">
         <b>精英男声</b><span>沉稳 · 低音 · 语速快</span>
@@ -71,7 +71,7 @@
       </button>
     </div>
     <button id="voiceTest" class="ghost-btn">试听当前声线</button>
-    <p class="hint" id="voiceHint">当前为系统声线：浏览器内置合成，离线可用；接入本地声线服务后自动切换。</p>
+    <p class="hint" id="voiceHint">声线由合成服务提供；服务不可用时自动回落到系统声线。</p>
   </section>
 </aside>
 
@@ -135,8 +135,8 @@
     <input id="settingsBase" placeholder="Base URL，如 https://api.deepseek.com" />
     <input id="settingsModel" placeholder="模型名，如 deepseek-chat" />
     <input id="settingsKey" type="password" placeholder="API Key（只存本机）" />
-    <input id="settingsTts" placeholder="本地克隆 TTS 地址（可选，如 http://127.0.0.1:9880/tts）" />
-    <p class="hint">不填本地地址时用的是「系统声线」：浏览器自带的语音合成，离线可用，不需要额外安装任何东西。</p>
+    <input id="settingsTts" placeholder="声线服务地址（桌面版默认同源 /api/tts，可留空）" />
+    <p class="hint">桌面版默认走同源合成服务；清空地址或断网时回落到系统声线，网页版使用系统声线。</p>
     <button id="settingsSave" class="ghost-btn">保存</button>
   </details>
 </aside>

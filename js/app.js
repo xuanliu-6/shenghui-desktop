@@ -11,10 +11,22 @@ import { Reminders } from './reminder.js';
 
 const $ = (sel) => document.querySelector(sel);
 
+// 桌面版默认走同源声线代理（不写死端口）；设置里能看到、可清空，清空后不再自动填回。
+const TTS_DESKTOP_DEFAULT = (() => {
+  if (!window.__shenghuiDesktop || !/^https?:$/.test(location.protocol)) return '';
+  return location.origin + '/api/tts';
+})();
+if (TTS_DESKTOP_DEFAULT && localStorage.getItem('axuan.tts') === null
+  && localStorage.getItem('axuan.tts.cleared') !== '1') {
+  localStorage.setItem('axuan.tts', TTS_DESKTOP_DEFAULT);
+}
+
 const memory = new Memory();
 const stage = new Stage();
 const hud = new Hud();
 const voice = new Voice();
+// 云端声线失效时只静默更新状态文字，不弹错误提示，播放自动回落到系统声线
+voice.onLocalState = (ok) => hud.setVoiceMode(ok ? voice.voiceMode : '系统声线');
 const reminders = new Reminders();
 const brain = new Brain({ memory, hud, reminders });
 const gesture = new Gesture();
@@ -494,16 +506,18 @@ $('#settingsSave').addEventListener('click', () => {
   const tts = $('#settingsTts').value.trim();
   if (tts) {
     localStorage.setItem('axuan.tts', tts);
+    localStorage.removeItem('axuan.tts.cleared');
     voice.localEndpoint = tts;
     voice.localFailAt = 0;  // 新地址，允许立即探测
-    hud.setVoiceMode('正在检测本地声线…');
-    // 实测 /health 通过才宣布接入，失败则如实显示系统声线
+    hud.setVoiceMode('正在检测声线…');
+    // 实测 /health 通过才宣布接入，失败则安静使用系统声线
     voice.probeLocal().then((ok) => {
       hud.setVoiceMode(voice.voiceMode);
-      hud.toast(ok ? '已接入本地神经声线' : '当前使用系统声线（可在设置里填入本地声线地址）');
+      hud.toast(ok ? '合成声线已接入' : '已使用系统声线');
     });
   } else {
     localStorage.removeItem('axuan.tts');
+    localStorage.setItem('axuan.tts.cleared', '1');
     voice.localEndpoint = '';
     voice.localAvailable = false;
     hud.setVoiceMode('系统声线');
@@ -623,13 +637,19 @@ document.addEventListener('visibilitychange', () => {
 
 /* ---------------- 开场 ---------------- */
 hud.addMsg('assistant', '我是盛惠。三万颗粒子已经就位——说「叫我某某」「我在杭州」，或者直接问我天气。');
+const voiceHintIdle = TTS_DESKTOP_DEFAULT
+  ? '云端合成声线：云健 / 云野 / 晓晓，需联网；断网或服务不可用时自动回落到系统声线。'
+  : '当前为系统声线：浏览器内置合成，离线可用；在下方「语言模型接入」里填声线服务地址即可切换。';
+const voiceHintReady = TTS_DESKTOP_DEFAULT
+  ? '云端合成声线已就绪：云健 / 云野 / 晓晓；断网时自动回落到系统声线。'
+  : '声线服务已接入，会优先走合成声线。';
 hud.setVoiceMode('系统声线');
-$('#voiceHint').textContent = '当前为系统声线：浏览器内置合成，离线可用；在下方「语言模型接入」里填本地声线地址即可切换。';
+$('#voiceHint').textContent = voiceHintIdle;
 // 启动时静默探测一次：只有实测通过才切换界面，不信任 localStorage 里的旧地址
 if (voice.localEndpoint) {
   voice.probeLocal().then((ok) => {
     hud.setVoiceMode(voice.voiceMode);
-    if (ok) $('#voiceHint').textContent = '已接入本地神经声线，会优先走本地声线。';
+    if (ok) $('#voiceHint').textContent = voiceHintReady;
   });
 }
 // 本地服务失败后按退避周期重试，服务晚启动也能自动接上
@@ -638,8 +658,8 @@ const localRetryTimer = setInterval(() => {
   voice.probeLocal().then((ok) => {
     if (ok) {
       hud.setVoiceMode(voice.voiceMode);
-      $('#voiceHint').textContent = '本地声线服务已恢复。';
-      hud.toast('本地神经声线已恢复');
+      $('#voiceHint').textContent = voiceHintReady;
+      hud.toast('合成声线已恢复');
     }
   });
 }, 10000);

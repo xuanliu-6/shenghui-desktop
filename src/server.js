@@ -6,6 +6,7 @@
 const http = require('node:http');
 const fs = require('node:fs');
 const path = require('node:path');
+const edgeTts = require('./edge-tts.js');
 
 /* ---------------- 检索代理（与网页版 serve.py 同一套抓取逻辑） ---------------- */
 const SEARCH_TTL = 5 * 60 * 1000;
@@ -140,6 +141,122 @@ function safeJoin(root, rel) {
   return resolved;
 }
 
+/* ---------------- 声线合成代理（同源 /api/tts） ---------------- */
+const TTS_BODY_LIMIT = 32 * 1024;
+
+function httpError(statusCode, message) {
+  const err = new Error(message);
+  err.statusCode = statusCode;
+  return err;
+}
+
+function readJsonBody(req, limit) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    let tooLarge = false;
+    req.on('data', (chunk) => {
+      size += chunk.length;
+      if (size > limit) {
+        tooLarge = true;
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => {
+      if (tooLarge) {
+        reject(httpError(413, 'payload too large'));
+        return;
+      }
+      try {
+        resolve(JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}'));
+      } catch {
+        reject(httpError(400, 'invalid json'));
+      }
+    });
+    req.on('error', reject);
+  });
+}
+
+function methodNotAllowed(res, allow) {
+  res.writeHead(405, { 'Content-Type': 'text/plain; charset=utf-8', Allow: allow });
+  res.end('Method Not Allowed');
+}
+
+/** GET/HEAD /api/tts/health、POST /api/tts/synthesize；其余路径返回 404。 */
+function handleTts(req, res, method, url) {
+  if (url.pathname === '/api/tts/health') {
+    if (method !== 'GET' && method !== 'HEAD') {
+      methodNotAllowed(res, 'GET, HEAD');
+      return;
+    }
+    const payload = { status: 'healthy' };
+    const body = Buffer.from(JSON.stringify(payload), 'utf8');
+    res.writeHead(200, {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Cache-Control': 'no-store',
+      'Access-Control-Allow-Origin': '*',
+      'Content-Length': body.length,
+    });
+    res.end(method === 'HEAD' ? undefined : body);
+    return;
+  }
+
+  if (url.pathname === '/api/tts/synthesize') {
+    if (method !== 'POST') {
+      methodNotAllowed(res, 'POST');
+      return;
+    }
+    const controller = new AbortController();
+    const onClose = () => controller.abort();
+    res.on('close', onClose);
+    readJsonBody(req, TTS_BODY_LIMIT)
+      .then((body) => {
+        if (typeof body.text !== 'string' || !body.text.trim()) throw httpError(400, 'text is required');
+        if (body.text.length > 2000) throw httpError(413, 'text too long');
+        return edgeTts.synthesize(body.text, String(body.voice || 'elite'), { signal: controller.signal });
+      })
+      .then((audio) => {
+        if (res.writableEnded) return;
+        res.writeHead(200, {
+          'Content-Type': 'audio/mpeg',
+          'Content-Length': audio.length,
+          'Cache-Control': 'no-store',
+          'Access-Control-Allow-Origin': '*',
+        });
+        res.end(audio);
+      })
+      .catch((err) => {
+        if (res.writableEnded || res.destroyed) return;
+        const status = err && Number.isInteger(err.statusCode) ? err.statusCode : 502;
+        const message = String(err && err.message ? err.message : err);
+        if (status >= 500) print('tts error:', message);
+        const body = Buffer.from(JSON.stringify({ error: message }), 'utf8');
+        res.writeHead(status, {
+          'Content-Type': 'application/json; charset=utf-8',
+          'Cache-Control': 'no-store',
+          'Content-Length': body.length,
+        });
+        res.end(body);
+      })
+      .finally(() => res.removeListener('close', onClose));
+    return;
+  }
+
+  res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+  res.end('Not Found');
+}
+
+// 主进程日志：只在终端输出，不写界面。
+function print(...args) {
+  try {
+    // eslint-disable-next-line no-console
+    console.log('[shenghui]', ...args);
+  } catch {
+    /* ignore */
+  }
+}
+
 /**
  * @param {object} opts
  * @param {string} opts.root 静态文件根目录（应用 dist 或开发目录）
@@ -154,6 +271,20 @@ function startStaticServer(opts) {
 
   const server = http.createServer((req, res) => {
     const method = req.method || 'GET';
+
+    let requestUrl = null;
+    try {
+      requestUrl = new URL(String(req.url || '/'), 'http://127.0.0.1');
+    } catch {
+      requestUrl = null;
+    }
+
+    // 声线合成代理：唯一允许 POST 的路径，其余非 GET/HEAD 仍然 405
+    if (requestUrl && requestUrl.pathname.indexOf('/api/tts/') === 0) {
+      handleTts(req, res, method, requestUrl);
+      return;
+    }
+
     if (method !== 'GET' && method !== 'HEAD') {
       res.writeHead(405, { 'Content-Type': 'text/plain; charset=utf-8', Allow: 'GET, HEAD' });
       res.end('Method Not Allowed');
@@ -161,12 +292,7 @@ function startStaticServer(opts) {
     }
 
     // 检索代理：结构与网页版 serve.py 一致，前端 hud.js 不用区分环境
-    let searchUrl = null;
-    try {
-      searchUrl = new URL(String(req.url || '/'), 'http://127.0.0.1');
-    } catch {
-      searchUrl = null;
-    }
+    const searchUrl = requestUrl;
     if (searchUrl && searchUrl.pathname === '/api/search') {
       const keyword = searchUrl.searchParams.get('q') || '';
       searchWeb(keyword)
