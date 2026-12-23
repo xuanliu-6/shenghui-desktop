@@ -62,13 +62,22 @@ export class Voice {
     this.speechToken = 0;
     this.speechGuard = null;
     this.localSource = null;
-    this.localController = null;      // 本地 TTS fetch 的 AbortController（fetch 飞行中也能秒断）
     this.localEndpoint = localStorage.getItem('axuan.tts') || '';
     this.localAvailable = false;      // 实测可用才为 true，不信任 localStorage
     this.localFailAt = 0;             // 上次失败时间，用于退避重试
     this.localRetryMs = 30000;        // 失败后重试间隔
     this.localChecking = null;        // 探测中的 Promise，避免并发重复探测
     this.voiceMode = '系统声线';       // 默认真实状态；探测成功后才改
+
+    // 云端声线：相邻句子并行预合成，再用 WebAudio 排程首尾相接，避免等 onended
+    this.localQueue = [];             // 待合成 / 待排程的句子任务
+    this.localSources = new Set();    // 已排程或正在播放的 AudioBufferSourceNode
+    this.localFallback = [];          // 合成失败后改走系统声线的句子
+    this.localActive = false;
+    this.localDraining = false;
+    this.localNextTime = 0;           // 下一句应排程的 AudioContext 时间
+    this.localSpokenStarted = false;
+    this.localSeq = 0;
 
     this.profileId = 'elite';
     this.voices = [];
@@ -348,12 +357,21 @@ export class Voice {
   speak(text) {
     const clean = (text || '').replace(/\s+/g, ' ').trim();
     if (!clean) return;
+    if (this.localActive) {
+      this.queue.push(clean);
+      if (this.localEndpoint && this.localAvailable) {
+        this.takeQueueIntoLocal();
+        this.drainLocal();
+      }
+      // 本地刚失败时先留在 queue，等已排程的音频播完再交给系统声线
+      return;
+    }
     this.queue.push(clean);
     if (!this.isSpeaking) this.pump();
   }
 
   async pump() {
-    if (this.currentUtt) return;
+    if (this.currentUtt || this.localActive) return;
     if (!this.queue.length) {
       if (this.isSpeaking) {
         this.isSpeaking = false;
@@ -361,24 +379,237 @@ export class Voice {
       }
       return;
     }
+    if (this.localEndpoint && this.localAvailable) {
+      this.startLocalSession();
+      return;
+    }
     const text = this.queue.shift();
     this.isSpeaking = true;
     this.speakingStartedAt = performance.now();
     if (this.onSpeakStart) this.onSpeakStart();
+    this.speakSystem(text);
+  }
 
-    const token = this.speechToken;
-    if (this.localEndpoint && this.localAvailable) {
-      try {
-        await this.speakLocal(text);
-        if (token !== this.speechToken) return;  // 等待期间被打断，不继续排队
-        this.pump();
-        return;
-      } catch (err) {
-        if (token !== this.speechToken || err && err.interrupted) return;  // 被打断，不降级、不惩罚
-        this.markLocalFail(err.message || String(err));
+  startLocalSession() {
+    if (!this.ctx) {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      this.ctx = new AC({ latencyHint: 'interactive' });
+    }
+    if (this.ctx.state === 'suspended') this.ctx.resume().catch(() => {});
+    this.localActive = true;
+    this.localDraining = false;
+    this.localNextTime = 0;
+    this.localSpokenStarted = false;
+    this.localFallback = [];
+    this.isSpeaking = true;
+    this.speakingStartedAt = performance.now();
+    this.takeQueueIntoLocal();
+    this.drainLocal();
+  }
+
+  /** 把 queue 里的句子搬进本地任务队列，并立刻并行预取下几句。 */
+  takeQueueIntoLocal() {
+    while (this.queue.length) {
+      this.localQueue.push({
+        id: ++this.localSeq,
+        text: this.queue.shift(),
+        state: 'new',
+        controller: null,
+        promise: null,
+        audio: null,
+        error: null,
+        fallbackHandled: false,
+      });
+    }
+    this.ensureLocalPrefetch();
+  }
+
+  ensureLocalPrefetch() {
+    if (!this.localActive) return;
+    const limit = 3;  // 同时最多 3 个合成请求，够覆盖正常对话节奏
+    let loading = 0;
+    for (const job of this.localQueue) if (job.state === 'loading') loading += 1;
+    for (const job of this.localQueue) {
+      if (loading >= limit) break;
+      if (job.state === 'new') {
+        this.startLocalJob(job);
+        loading += 1;
       }
     }
-    this.speakSystem(text);
+  }
+
+  startLocalJob(job) {
+    job.state = 'loading';
+    const controller = new AbortController();
+    job.controller = controller;
+    const endpoint = this.localEndpoint.replace(/\/$/, '');
+    job.promise = (async () => {
+      try {
+        const res = await fetch(endpoint + '/synthesize', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ text: job.text, voice: this.profileId, format: 'wav' }),
+          signal: controller.signal,
+        });
+        if (!res.ok) throw new Error('TTS ' + res.status);
+        const buf = await res.arrayBuffer();
+        const audio = await this.ctx.decodeAudioData(buf);
+        const trimmed = this.trimSilence(audio);
+        if (!trimmed) throw new Error('音频为空');
+        return trimmed;
+      } finally {
+        job.controller = null;
+      }
+    })();
+    job.promise.then((audio) => {
+      job.audio = audio;
+      job.state = 'ready';
+      this.drainLocal();
+    }).catch((err) => {
+      if (err && (err.name === 'AbortError' || err.interrupted)) {
+        job.state = 'aborted';
+        return;
+      }
+      job.error = err;
+      job.state = 'failed';
+      this.handleLocalJobFailure(job);
+    });
+  }
+
+  /**
+   * 裁掉合成音频首尾的静音，只留 15ms 缓冲；返回 offset / duration 供 start(when, offset, duration)。
+   */
+  trimSilence(buffer) {
+    const data = buffer.getChannelData(0);
+    const sr = buffer.sampleRate;
+    const threshold = 0.004;
+    let first = 0;
+    while (first < data.length && Math.abs(data[first]) <= threshold) first += 1;
+    let last = data.length - 1;
+    while (last > first && Math.abs(data[last]) <= threshold) last -= 1;
+    if (last <= first) return null;
+    const pad = Math.round(sr * 0.015);
+    first = Math.max(0, first - pad);
+    last = Math.min(data.length - 1, last + pad);
+    return { buffer, offset: first / sr, duration: (last - first + 1) / sr };
+  }
+
+  /** 一次把已就绪的句子按 AudioContext 时间轴首尾相接排好，不等上一句 onended。 */
+  async drainLocal() {
+    if (!this.localActive || this.localDraining) return;
+    this.localDraining = true;
+    const token = this.speechToken;
+    try {
+      while (token === this.speechToken && this.localActive && this.localQueue.length) {
+        const job = this.localQueue[0];
+        if (job.state === 'new') {
+          this.startLocalJob(job);
+          this.ensureLocalPrefetch();
+        }
+        if (job.state === 'new' || job.state === 'loading') {
+          try {
+            await job.promise;
+          } catch (err) {
+            // 失败在 promise.catch 里统一处理
+          }
+        }
+        if (token !== this.speechToken || !this.localActive) return;
+        if (job.state === 'ready') {
+          this.scheduleLocal(job.audio);
+          if (this.localQueue[0] === job) this.localQueue.shift();
+          this.ensureLocalPrefetch();
+          continue;
+        }
+        if (job.state === 'failed' || job.state === 'aborted') {
+          if (this.localQueue[0] === job) this.localQueue.shift();
+          continue;
+        }
+        break;
+      }
+    } finally {
+      this.localDraining = false;
+      this.maybeFinishLocal();
+    }
+  }
+
+  scheduleLocal(audio) {
+    if (!audio || !audio.duration) return;
+    const ctx = this.ctx;
+    const when = Math.max(ctx.currentTime + 0.02, this.localNextTime || 0);
+    const end = when + audio.duration;
+    const src = ctx.createBufferSource();
+    src.buffer = audio.buffer;
+    const gain = ctx.createGain();
+    const fade = Math.min(0.006, audio.duration / 4);
+    gain.gain.setValueAtTime(0, when);
+    gain.gain.linearRampToValueAtTime(1, when + fade);
+    gain.gain.setValueAtTime(1, Math.max(when + fade, end - fade));
+    gain.gain.linearRampToValueAtTime(0, end);
+    src.connect(gain);
+    gain.connect(ctx.destination);
+    src.onended = () => {
+      this.localSources.delete(src);
+      try { gain.disconnect(); } catch (err) { /* noop */ }
+      if (this.localSource === src) this.localSource = null;
+      this.maybeFinishLocal();
+    };
+    this.localSources.add(src);
+    this.localSource = src;
+    this.localNextTime = end;
+    try {
+      src.start(when, audio.offset, audio.duration);
+    } catch (err) {
+      this.localSources.delete(src);
+      try { gain.disconnect(); } catch (e) { /* noop */ }
+    }
+    if (!this.localSpokenStarted) {
+      this.localSpokenStarted = true;
+      this.speakingStartedAt = performance.now();
+      if (this.onSpeakStart) this.onSpeakStart();
+    }
+  }
+
+  maybeFinishLocal() {
+    if (!this.localActive) return;
+    if (this.localSources.size || this.localQueue.length || this.localDraining) return;
+    this.finishLocalSession();
+  }
+
+  finishLocalSession() {
+    if (!this.localActive) {
+      if (!this.isSpeaking && this.queue.length) this.pump();
+      return;
+    }
+    this.localActive = false;
+    this.localDraining = false;
+    this.localNextTime = 0;
+    this.localSpokenStarted = false;
+    const fallback = this.localFallback;
+    this.localFallback = [];
+    if (fallback.length) this.queue.unshift(...fallback);
+    const hasNext = this.queue.length > 0;
+    this.isSpeaking = false;
+    if (hasNext) this.pump();
+    else if (this.onSpeakEnd) this.onSpeakEnd();
+  }
+
+  /** 某句合成失败：已排程的继续播完，未排程的整段改走系统声线，不硬切当前句。 */
+  handleLocalJobFailure(job) {
+    if (job && job.fallbackHandled) return;
+    if (job) job.fallbackHandled = true;
+    const reason = job && job.error && job.error.message ? job.error.message : 'synthesis failed';
+    const pending = [];
+    for (const item of this.localQueue) {
+      pending.push(item.text);
+      if (item.controller) {
+        try { item.controller.abort(); } catch (err) { /* noop */ }
+      }
+    }
+    while (this.queue.length) pending.push(this.queue.shift());
+    this.localQueue.length = 0;
+    this.localFallback = pending;
+    this.markLocalFail(reason);
+    if (!this.localSources.size) this.finishLocalSession();
   }
 
   speakSystem(text) {
@@ -423,59 +654,30 @@ export class Voice {
     }
   }
 
-  async speakLocal(text) {
-    // 声线服务的合成接口是 POST /synthesize，不是根路径
-    const endpoint = this.localEndpoint.replace(/\/$/, '');
-    const token = this.speechToken;
-    this.localController = new AbortController();
-    let buf;
-    try {
-      const res = await fetch(endpoint + '/synthesize', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ text, voice: this.profileId, format: 'wav' }),
-        signal: this.localController.signal,
-      });
-      if (!res.ok) throw new Error('TTS ' + res.status);
-      buf = await res.arrayBuffer();
-    } finally {
-      this.localController = null;
-    }
-    // fetch 飞行中若被 cancel，token 已变——绝不播放被打断的那句
-    if (token !== this.speechToken) throw { interrupted: true };
-    if (!this.ctx) {
-      const AC = window.AudioContext || window.webkitAudioContext;
-      this.ctx = new AC();
-      await this.ctx.resume();
-    }
-    const audio = await this.ctx.decodeAudioData(buf);
-    if (token !== this.speechToken) throw { interrupted: true };
-    const src = this.ctx.createBufferSource();
-    src.buffer = audio;
-    src.connect(this.ctx.destination);
-    this.localSource = src;
-    await new Promise((resolve) => {
-      src.onended = resolve;
-      try { src.start(); } catch (e) { resolve(); }
-    });
-    this.localSource = null;
-  }
-
   cancel() {
     this.queue.length = 0;
     this.speechToken += 1;
     clearTimeout(this.speechGuard);
-    // 打断正在飞行中的本地 TTS 请求（fetch 阶段也能秒断）
-    if (this.localController) {
-      try { this.localController.abort(); } catch (err) { /* noop */ }
-      this.localController = null;
+    // 打断所有飞行中的合成请求，以及已排程 / 正在播放的音频（预取也要立刻停）
+    for (const job of this.localQueue) {
+      if (job.controller) {
+        try { job.controller.abort(); } catch (err) { /* noop */ }
+      }
     }
+    this.localQueue.length = 0;
+    for (const src of this.localSources) {
+      src.onended = null;
+      try { src.stop(); } catch (err) { /* noop */ }
+    }
+    this.localSources.clear();
+    this.localFallback.length = 0;
+    this.localActive = false;
+    this.localDraining = false;
+    this.localNextTime = 0;
+    this.localSpokenStarted = false;
+    this.localSource = null;
     if (window.speechSynthesis) {
       try { window.speechSynthesis.cancel(); } catch (err) { /* noop */ }
-    }
-    if (this.localSource) {
-      try { this.localSource.stop(); } catch (err) { /* noop */ }
-      this.localSource = null;
     }
     this.currentUtt = null;
     this.isSpeaking = false;
