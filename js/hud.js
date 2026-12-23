@@ -489,7 +489,9 @@ export class Hud {
     const own = this.defaultCity ? String(this.defaultCity() || '').trim() : '';
     if (own) return own;
     if (this.ipCity) return this.ipCity;
-    for (const url of ['https://ipwho.is/', 'https://ipapi.co/json/']) {
+    // 顺序按实测可用性排：ipinfo / ip.sb 在浏览器里都带 CORS 头且稳定；
+    // ipapi.co 不带 Access-Control-Allow-Origin，浏览器必然报跨域错误，已剔除。
+    for (const url of ['https://ipinfo.io/json', 'https://api.ip.sb/geoip', 'https://ipwho.is/']) {
       try {
         const data = await fetchJSON(url, 5000);
         const city = String((data && (data.city || data.region)) || '').trim();

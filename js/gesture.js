@@ -49,10 +49,12 @@ const THUMB_EXTEND_REACH = 0.86;
 const THUMB_EXTEND_UNFOLD = 0.98;
 const THUMB_FOLD_REACH = 0.76;
 
-// 推理限频：MediaPipe 在 WASM 里跑主线程，真机（Iris Xe）实测单次 send 约 19ms。
-// 摄像头约 30fps，每帧都推就等于每秒吃掉 60% 的主线程预算，实测帧率会从 144 掉到 50。
-// 手势动作本身很慢，10fps 的推理足够识别，剩下的帧预算留给粒子渲染。
-const INFER_MIN_GAP = 100;
+// 推理节拍：MediaPipe 在 WASM 里跑主线程，单帧 send 的耗时跟显卡走
+// （真机实测 RTX 3060 约 11ms，Iris Xe 约 19ms），所以不能写死一个间隔：
+// 实测快就用 33ms 一拍（最跟手，主线程约 35%），慢就退到 100ms，否则帧预算被吃满。
+const INFER_GAPS = { fast: 33, normal: 50, slow: 100 };
+const INFER_PROBE_FRAMES = 6;     // 先量若干帧再定节拍
+const STABLE_MIN_MS = 20;         // 连续两帧之间的最小间隔，防同一帧结果重复计数
 
 // 21 个关键点的骨架连线，用来在小窗预览上画关键点
 const CONNECTIONS = [
@@ -109,6 +111,9 @@ export class Gesture {
     this.clap = { far: false, farAt: 0, hits: [], firedAt: 0 };
     this.frameErrorShown = false;
     this.lastInferAt = 0;
+    this.inferGap = INFER_GAPS.fast;   // 还没量过代价时先按最跟手的节拍跑
+    this.inferCost = [];
+    this.inferFrames = 0;
     this.previewMode = this._savedPreviewMode();
   }
 
@@ -183,8 +188,9 @@ export class Gesture {
       onFrame: async () => {
         if (!this.hands || !this.dom || this.dom.video.readyState < 2) return;
         const now = performance.now();
-        if (now - this.lastInferAt < INFER_MIN_GAP) return;
+        if (now - this.lastInferAt < this.inferGap) return;
         this.lastInferAt = now;
+        const started = now;
         try {
           await this.hands.send({ image: this.dom.video });
         } catch (err) {
@@ -192,6 +198,8 @@ export class Gesture {
             this.frameErrorShown = true;
             this.emit('error', err);
           }
+        } finally {
+          this._tuneInfer(performance.now() - started);
         }
       },
       width: 640,
@@ -236,6 +244,24 @@ export class Gesture {
       this.dom.root.hidden = true;
       this._clearCanvas();
       this._setBadge(null, '等待手势…');
+    }
+  }
+
+  /* ---------------- 推理节拍自适应 ---------------- */
+  /** 用实测的单帧推理耗时挑节拍：快就 33ms 跟手，慢就退到 100ms 保帧率。 */
+  _tuneInfer(costMs) {
+    this.inferFrames += 1;
+    if (this.inferFrames <= 1) return;          // 第一帧含模型预热，不算
+    this.inferCost.push(costMs);
+    if (this.inferCost.length > 10) this.inferCost.shift();
+    if (this.inferCost.length < INFER_PROBE_FRAMES) return;
+    const sorted = this.inferCost.slice().sort((a, b) => a - b);
+    const median = sorted[Math.floor(sorted.length / 2)];
+    const next = median <= 12 ? INFER_GAPS.fast : median <= 20 ? INFER_GAPS.normal : INFER_GAPS.slow;
+    if (next !== this.inferGap) {
+      this.inferGap = next;
+      this.inferCost = [];
+      this.inferFrames = 0;
     }
   }
 
@@ -331,7 +357,8 @@ export class Gesture {
   }
 
   _draw(lmList) {
-    if (!this.dom) return;
+    // 小窗收起时不画骨架：画在隐藏的 canvas 上纯属白烧主线程
+    if (!this.dom || this.dom.body.hidden) return;
     const canvas = this.dom.canvas;
     const ctx = canvas.getContext('2d');
     const w = canvas.width;
@@ -513,7 +540,9 @@ export class Gesture {
       return;
     }
     if (raw === this.emitted) return;
-    if (this.candidateFrames < 2 || now - this.candidateAt < 60) return;
+    // 两帧确认就够：之前要求「≥60ms 的两帧」，在 30fps 摄像头下等于要等第三帧，
+    // 实测按 33ms 节拍时这会把响应从 50ms 拖到 70ms 以上。
+    if (this.candidateFrames < 2 || now - this.candidateAt < STABLE_MIN_MS) return;
     if (now - (this.lastEmitAt[raw] || 0) < 850) return;
 
     this.emitted = raw;
